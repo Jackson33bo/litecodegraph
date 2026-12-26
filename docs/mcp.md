@@ -196,6 +196,43 @@ Add to `.vscode/mcp.json` in your workspace:
 }
 ```
 
+### Zed
+
+Add a local server to your user settings file, `settings.json`.
+The most reliable way to open the correct file for your installation
+is to run `zed: open settings file` from Zed's Command Palette.
+The default location is `~/.config/zed/settings.json` on Linux and
+`~/.zed/settings.json` on macOS.
+
+Merge the following entry into the top-level `context_servers`
+object (preserve any other settings already in the file):
+
+```json
+{
+  "context_servers": {
+    "codegraph": {
+      "command": "python",
+      "args": ["-m", "litecodegraph.mcp"]
+    }
+  }
+}
+```
+
+Zed starts this as a local stdio server. The `command` must resolve
+to the Python interpreter where `litecodegraph` is installed. If
+`python` is not on Zed's `PATH`, or the package is installed in a
+virtual environment or pipx environment, replace it with that
+environment's Python executable's absolute path (for example,
+`/path/to/venv/bin/python` on Linux/macOS or
+`C:\\path\\to\\venv\\Scripts\\python.exe` on Windows).
+See the **Which `python`?** note above; environment paths vary by
+installation.
+
+For details, see Zed's official
+[MCP documentation](https://zed.dev/docs/ai/mcp),
+[settings reference](https://zed.dev/docs/reference/all-settings),
+and [FAQ: configuration file locations](https://zed.dev/faq).
+
 ### Generic stdio / Freehand
 
 Any MCP client that launches a stdio server can run
