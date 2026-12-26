@@ -224,7 +224,7 @@ to the Python interpreter where `litecodegraph` is installed. If
 virtual environment or pipx environment, replace it with that
 environment's Python executable's absolute path (for example,
 `/path/to/venv/bin/python` on Linux/macOS or
-`C:\\path\\to\\venv\\Scripts\\python.exe` on Windows).
+`C:/path/to/venv/Scripts/python.exe` on Windows).
 See the **Which `python`?** note above; environment paths vary by
 installation.
 
