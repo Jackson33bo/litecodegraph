@@ -8541,7 +8541,7 @@ def test_index_does_not_recurse_into_git_submodules(tmp_path):
     source.mkdir()
     _init_git_project(source)
     (source / "hidden.py").write_text("def submodule_hidden():\n    return 2\n")
-    (project / "visible.py").write_text("def visible():\\n    return 1\\n")
+    (project / "visible.py").write_text("def visible():\n    return 1\n")
     import subprocess as _subprocess
     _subprocess.run(["git", "-C", str(source), "add", "hidden.py"],
                     check=True, stdout=_subprocess.PIPE,
