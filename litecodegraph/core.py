@@ -984,7 +984,8 @@ def _resolve_relative_module(rel_path: str, level: int, mod_name: Optional[str])
     return posixpath.join(*base, "__init__.py") if base else "__init__.py"
 
 
-def _module_binding_state(tree: Any, rel_path: str) -> dict:
+def _module_binding_state(tree: Any, rel_path: str, *,
+                          package_bindings: bool = False) -> dict:
     """Possible final module-level bindings per name.
 
     Returns {name: {value, ...}} where a value is
@@ -1072,6 +1073,16 @@ def _module_binding_state(tree: Any, rel_path: str) -> dict:
             else:
                 return
             for alias in node.names:
+                if package_bindings:
+                    if alias.name == "*":
+                        # Any child name could be supplied by this import.
+                        bind("*", None, conditional)
+                        continue
+                    if (target == rel_path and
+                            (alias.asname or alias.name) == alias.name):
+                        # From . import x reads the package's own x. It
+                        # neither competes with x.py nor clears a prior x.
+                        continue
                 if alias.name != "*":
                     bind(alias.asname or alias.name,
                          (target, alias.name), conditional)
@@ -1216,9 +1227,10 @@ def _reexports_from_state(state: dict,
 
 
 def _python_bindings(tree: Any, rel_path: str) -> dict:
-    state = _module_binding_state(tree, rel_path)
+    package = posixpath.basename(rel_path) == "__init__.py"
+    state = _module_binding_state(tree, rel_path, package_bindings=package)
     exports = _reexports_from_state(state)
-    if posixpath.basename(rel_path) == "__init__.py":
+    if package:
         # Keep local package bindings too. Even an assignment without
         # a symbol row can compete with a same-named submodule.
         for name in state:
@@ -8831,11 +8843,13 @@ def resolve_reexport_edges(symbols_set: set, edges: list,
             continue
         first, remainder = m.group(1), m.group(2)
         if (files_set and posixpath.basename(to_file) == "__init__.py"
-                and to_file in files_set and not frm.startswith(to_file + "::")):
+                and to_file in files_set):
             base = posixpath.join(posixpath.dirname(to_file), first)
             modules = [path for path in (base + ".py", base + "/__init__.py")
                        if path in files_set]
-            if len(modules) > 1 or (modules and first in _REEXPORTS.get(to_file, {})):
+            bindings = _REEXPORTS.get(to_file, {})
+            if len(modules) > 1 or (modules and (
+                    first in bindings or "*" in bindings or "__getattr__" in bindings)):
                 edges[i] = (frm, _unresolved_target(to, "ambiguous_symbol"),
                             kind) + tuple(edge[3:])
                 continue

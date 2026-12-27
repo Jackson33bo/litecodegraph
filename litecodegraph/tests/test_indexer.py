@@ -1283,6 +1283,39 @@ def test_python_package_member_resolution(tmp_path, package):
     conn.close()
 
 
+@pytest.mark.parametrize("initializer", [
+    "from .other import *\n",
+    "def __getattr__(name): return object()\n",
+])
+def test_python_dynamic_package_attributes_block_submodule(tmp_path, initializer):
+    _, _, conn = _index_files(tmp_path, {
+        "pkg/__init__.py": initializer,
+        "pkg/other.py": "helpers = object()\n",
+        "pkg/helpers.py": "def run(): pass\n",
+        "app.py": "from pkg import helpers\ndef go(): helpers.run()\n",
+    })
+    assert not any(frm == "app.py::go" and kind == "calls"
+                   for frm, _, kind, _ in _all_edges(conn))
+    assert any(frm == "app.py::go" and reason == "ambiguous_symbol"
+               for frm, _, _, reason, _ in _unresolved(conn))
+    conn.close()
+
+
+def test_python_initializer_imports_own_submodule(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "pkg/__init__.py": (
+            "def start(): pass\n"
+            "from . import helpers, start\n"
+            "def go():\n    helpers.run()\n    start.run()\n"),
+        "pkg/helpers.py": "def run(): pass\n",
+        "pkg/start.py": "def run(): pass\n",
+    })
+    assert {to for frm, to, kind, _ in _all_edges(conn)
+            if frm == "pkg/__init__.py::go" and kind == "calls"} == {
+                "pkg/helpers.py::run"}
+    conn.close()
+
+
 def test_python_wildcard_import_honors_all(tmp_path):
     """from lib import * resolves names in __all__ (calls, method
     calls, class bases) and nothing else: a public name excluded

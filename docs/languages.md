@@ -76,7 +76,10 @@ Details that matter:
 
 - For `from . import helpers` and `from pkg import helpers`, a call to
   `helpers.run()` resolves to the indexed submodule when the package
-  initializer has no competing binding. If only the initializer defines
+  initializer has no competing binding, even for calls in the initializer
+  itself. A wildcard import or module-level `__getattr__` in the initializer
+  can supply the name, so the resolver leaves it ambiguous in those cases.
+  If only the initializer defines
   a function named `helpers`, a call to `helpers()` resolves there.
 
 **Unresolved (no resolved edge):** dynamic dispatch,
