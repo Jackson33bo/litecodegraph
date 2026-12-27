@@ -130,7 +130,7 @@ codegraph diff <before.db> <after.db> [--json]             # call-graph changes
 Run `codegraph doctor` to check the index without rebuilding it. Before
 sharing the report, review local paths and file names. With `--json`,
 `status` is `ok` (exit 0), or `missing`, `unreadable`, `outdated`,
-`broken` (foreign key violations) or `incomplete` (exit 1). The
+`broken` (SQLite quick check or foreign key violations) or `incomplete` (exit 1). The
 `error` field explains failures. Unknown metadata is `null`.
 
 - `versions` lists litecodegraph, Python, tree-sitter and the installed grammar versions.
@@ -138,6 +138,8 @@ sharing the report, review local paths and file names. With `--json`,
 - `schema_version` reports the layout (`current` or `legacy`). The database
   stores no numeric schema version. `resolver_version` and `id_version` are the stored markers.
 - `index_complete` and `index_failed` describe the last indexing run.
+  Missing or inconsistent completion records and missing project roots
+  prevent a healthy verdict.
 - `counts` gives files, symbols and edges. `edges_by_kind` breaks down the
   edge total and `foreign_key_violations` counts failed references.
 

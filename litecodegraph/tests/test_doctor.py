@@ -73,3 +73,48 @@ def test_unhealthy(index, status, monkeypatch, capsys):
         assert not index.exists()
     else:
         assert index.read_bytes() == before
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE meta SET value=x'41' WHERE key='project_root'",
+    "UPDATE meta SET value=x'41' WHERE key='id_version'",
+    "UPDATE edges SET kind=x'41'",
+    "DELETE FROM meta WHERE key='project_root'",
+    "UPDATE meta SET value=NULL WHERE key='project_root'",
+    "DELETE FROM meta WHERE key='index_complete'",
+    "DELETE FROM meta WHERE key='index_failed'",
+    "UPDATE meta SET value='invalid' WHERE key='index_failed'",
+    """UPDATE meta SET value='["failed.py"]' WHERE key='index_failed'""",
+])
+def test_unverifiable_metadata(index, sql, monkeypatch, capsys):
+    with closing(sqlite3.connect(index)) as conn:
+        conn.execute(sql)
+        conn.commit()
+    before = index.read_bytes()
+    argv = ["codegraph", "doctor", "--db", str(index)]
+    for options in ([], ["--json"]):
+        monkeypatch.setattr("sys.argv", argv + options)
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+        output = capsys.readouterr().out
+        if options:
+            report = json.loads(output)
+            assert report["status"] == "unreadable"
+            if "index_" in sql:
+                assert report["index_complete"] is None
+                assert report["index_failed"] != []
+        else:
+            assert "Status: unreadable" in output
+    assert index.read_bytes() == before
+
+
+def test_corrupt_page(index):
+    with closing(sqlite3.connect(index)) as conn:
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+        page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='files'").fetchone()[0]
+    data = bytearray(index.read_bytes())
+    data[(page - 1) * size] = 0
+    index.write_bytes(data)
+    assert core.diagnose_index(str(index))["status"] == "broken"
+    assert index.read_bytes() == data

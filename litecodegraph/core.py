@@ -798,7 +798,7 @@ def _within_root(root_resolved: Path, candidate: Path) -> bool:
     return True
 
 
-def _index_completeness(conn: sqlite3.Connection) -> tuple:
+def _index_completeness(conn: sqlite3.Connection, *, strict: bool = False) -> tuple:
     """Persisted (complete, failed) from meta.
 
     complete is True/False for DBs indexed since completeness was
@@ -810,17 +810,27 @@ def _index_completeness(conn: sqlite3.Connection) -> tuple:
             "SELECT key, value FROM meta WHERE key IN "
             "('index_complete', 'index_failed')").fetchall())
     except sqlite3.Error:
+        if strict:
+            raise
         return None, []
+    # Doctor cannot certify an index using the legacy empty-list fallback.
+    raw = meta.get("index_failed")
+    if strict and (meta.get("index_complete") not in ("0", "1")
+                   or not isinstance(raw, str)):
+        return None, None
     if "index_complete" not in meta:
         return None, []
-    failed = []
     try:
-        parsed = json.loads(meta.get("index_failed") or "[]")
-        if isinstance(parsed, list):
-            failed = [str(p) for p in parsed]
-    except ValueError:
-        failed = []
-    return meta["index_complete"] == "1", failed
+        parsed = json.loads(raw or "")
+    except (ValueError, RecursionError):
+        parsed = None
+    complete = meta["index_complete"] == "1"
+    if strict:
+        if not isinstance(parsed, list) or not all(isinstance(p, str) for p in parsed):
+            return None, None
+        if complete and parsed:
+            return None, parsed
+    return complete, [str(p) for p in parsed] if isinstance(parsed, list) else []
 
 
 def _completeness_fields(conn: sqlite3.Connection) -> dict:
@@ -14139,6 +14149,14 @@ def diagnose_index(db_path: Optional[str] = None) -> dict:
         conn = connect_readonly(path)
         try:
             conn.execute("BEGIN")
+            try:
+                healthy = conn.execute("PRAGMA quick_check").fetchone() == ("ok",)
+            except sqlite3.DatabaseError as exc:
+                result.update(status="broken", error=str(exc))
+                return result
+            if not healthy:
+                result.update(status="broken", error="SQLite quick check failed")
+                return result
             tables = {r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'")}
             # There is no numeric schema marker. Use the same layout
@@ -14146,11 +14164,17 @@ def diagnose_index(db_path: Optional[str] = None) -> dict:
             current = _is_current_schema(conn, tables)
             result["schema_version"] = "current" if current else "legacy"
             if "meta" in tables:
-                result.update(conn.execute(
+                metadata = dict(conn.execute(
                     "SELECT key, value FROM meta WHERE key IN "
                     "('project_root', 'id_version', 'resolver_version')"))
-            result.update(_completeness_fields(conn))
+                if any(v is not None and not isinstance(v, str) for v in metadata.values()):
+                    raise ValueError("Expected text in index metadata")
+                result.update(metadata)
+                result["index_complete"], result["index_failed"] = _index_completeness(
+                    conn, strict=True)
             files, symbols, edges, kinds = _graph_counts(conn)
+            if any(not isinstance(k, str) for k in kinds):
+                raise ValueError("Expected text for edge kinds")
             violations = sum(1 for _ in conn.execute("PRAGMA foreign_key_check"))
             result.update(counts=dict(files=files, symbols=symbols, edges=edges),
                           edges_by_kind=kinds, foreign_key_violations=violations)
@@ -14160,13 +14184,15 @@ def diagnose_index(db_path: Optional[str] = None) -> dict:
                   or result["resolver_version"] != RESOLVER_VERSION):
                 result.update(status="outdated", error="Version mismatch. Rebuild with "
                               "codegraph index <project> --force")
+            elif not (result["project_root"] or "").strip() or result["index_complete"] is None:
+                result.update(status="unreadable", error="Missing or inconsistent index metadata")
             elif result["index_complete"] is False:
                 result.update(status="incomplete", error="Some files could not be indexed")
         finally:
             conn.close()
     except FileNotFoundError as exc:
         result.update(status="missing", error=str(exc))
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, ValueError) as exc:
         result.update(status="unreadable", error=str(exc))
     return result
 
