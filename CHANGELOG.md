@@ -5,6 +5,10 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+### Changed
+- Rust methods from different specializations of the same trait now have
+  distinct IDs. Existing indexes rebuild once on the next index or watch run.
+
 ### Added
 - `codegraph doctor` checks index health and reports parser versions in text or JSON.
 
