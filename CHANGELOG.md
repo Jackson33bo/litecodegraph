@@ -52,8 +52,9 @@ All notable changes to litecodegraph. Format follows
 - **Contributor documentation** (#37/#38 @rajumuke-dev,
   #39 @shi1720, #40 @Jackson33bo): FAQ updated to 7 MCP
   tools, CLI `--help` text, quickstart `show`/`explore`
-  examples, and a synced README CLI synopsis. CONTRIBUTING
-  improved (#28).
+  examples, a synced README CLI synopsis, and module
+  docstrings pointing at live CLI help (#57, @shi1720).
+  CONTRIBUTING improved (#28).
 
 ## 0.6.0 — 2026-12-26
 
