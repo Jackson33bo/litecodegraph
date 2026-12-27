@@ -8487,7 +8487,7 @@ def test_git_listing_disables_repo_configured_hooks(tmp_path, monkeypatch):
         captured["args"] = args
         captured["kwargs"] = kwargs
         return type("Result", (), {"returncode": 0,
-                                   "stdout": b"tracked.py\\0"})()
+                                   "stdout": b"tracked.py\0"})()
 
     monkeypatch.setattr(core.subprocess, "run", fake_run)
     assert core._git_visible_paths(str(project)) == {"tracked.py"}
@@ -8518,11 +8518,11 @@ def test_index_does_not_recurse_into_nested_git_repositories(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     _init_git_project(project)
-    (project / "visible.py").write_text("def visible():\\n    return 1\\n")
+    (project / "visible.py").write_text("def visible():\n    return 1\n")
     nested = project / "nested"
     nested.mkdir()
     _init_git_project(nested)
-    (nested / "hidden.py").write_text("def nested_hidden():\\n    return 2\\n")
+    (nested / "hidden.py").write_text("def nested_hidden():\n    return 2\n")
     import subprocess as _subprocess
     _subprocess.run(["git", "-C", str(project), "add", "visible.py"],
                     check=True, stdout=_subprocess.PIPE,
@@ -8540,7 +8540,7 @@ def test_index_does_not_recurse_into_git_submodules(tmp_path):
     source = tmp_path / "submodule-source"
     source.mkdir()
     _init_git_project(source)
-    (source / "hidden.py").write_text("def submodule_hidden():\\n    return 2\\n")
+    (source / "hidden.py").write_text("def submodule_hidden():\n    return 2\n")
     (project / "visible.py").write_text("def visible():\\n    return 1\\n")
     import subprocess as _subprocess
     _subprocess.run(["git", "-C", str(source), "add", "hidden.py"],
