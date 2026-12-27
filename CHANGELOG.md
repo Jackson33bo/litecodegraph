@@ -8,6 +8,10 @@ All notable changes to litecodegraph. Format follows
 ### Added
 - `codegraph doctor` checks index health and reports parser versions in text or JSON.
 
+### Fixed
+- Python package imports resolve calls through a unique submodule or package
+  symbol. Competing bindings remain unresolved.
+
 ## 0.6.1 — 2026-12-27
 
 ### Fixed
