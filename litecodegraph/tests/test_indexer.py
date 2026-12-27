@@ -7,6 +7,7 @@ import shutil
 import sys
 import pytest
 from litecodegraph.core import (
+    ID_VERSION,
     connect,
     connect_readonly,
     index_project,
@@ -727,7 +728,7 @@ def test_old_db_auto_force_reindex():
     assert result["indexed"] == 1, result
     assert "mod.py::ghost" not in ids, ids
     assert "mod.py::A.run" in ids and "mod.py::B.run" in ids, ids
-    assert version is not None and version[0] == "4"
+    assert version is not None and version[0] == ID_VERSION
 
 
 def test_old_db_without_resolver_version_rebuilds_once(tmp_path):
@@ -2762,6 +2763,40 @@ def test_module_sentinel_does_not_collide_with_def_file(tmp_path):
     assert show["symbol"] == "mod.py::file", show
 
 
+def test_rust_generic_trait_impls_keep_distinct_methods(tmp_path):
+    proj, db, conn = _index_files(tmp_path, {
+        "lib.rs": (
+            "struct Widget;\n"
+            "trait Convert<T> { fn get(&self) -> T; fn run(&self) -> T; }\n"
+            "impl Convert<u8> for Widget {\n"
+            "    fn get(&self) -> u8 { 8 }\n"
+            "    fn run(&self) -> u8 { self.get() }\n"
+            "}\n"
+            "impl Convert<u16> for Widget {\n"
+            "    fn get(&self) -> u16 { 16 }\n"
+            "    fn run(&self) -> u16 { self.get() }\n"
+            "}\n"),
+    })
+    methods = dict(conn.execute("SELECT id, line_start FROM symbols WHERE kind='method'"))
+    edges = _all_edges(conn)
+    assert ("lib.rs::Widget", "lib.rs::Convert", "implements", "lib.rs") in edges
+    for bits, line in [(8, 4), (16, 8)]:
+        prefix = f"lib.rs::<Widget as Convert<u{bits}>>::"
+        assert methods[prefix + "get"] == line
+        assert methods[prefix + "run"] == line + 1
+        assert (prefix + "run", prefix + "get", "calls", "lib.rs") in edges
+        shown = json.loads(query_show(conn, prefix + "get", as_json=True))
+        assert f"-> u{bits}" in _show_source(shown)
+        assert prefix + "get" in query_explore(conn, prefix + "run", as_json=True)
+        assert prefix + "run" in query_blast(conn, prefix + "get", as_json=True)
+    _assert_no_dangling(conn)
+    conn.execute("UPDATE meta SET value='4' WHERE key='id_version'")
+    conn.commit()
+    conn.close()
+    assert index_project(str(proj), db)["indexed"] == 1
+    assert index_project(str(proj), db)["indexed"] == 0
+
+
 def test_rust_trait_qualified_ids_and_trait_aware_self(tmp_path):
     """G06: two traits' run() for one type are distinct symbols;
     self.run() inside one trait impl resolves to that trait,
@@ -3037,7 +3072,7 @@ def test_v052_db_index_upgrade_rebuilds_to_current_ids(tmp_path):
     ).fetchone()[0]
     _assert_no_dangling(conn)
     conn.close()
-    assert version == "4"
+    assert version == ID_VERSION
     assert "mod.py::@module" in ids and "mod.py::file" not in ids
     assert ("app.py::main", "missing.py::gone", "calls",
             "missing_module", "app.py") in unresolved, unresolved

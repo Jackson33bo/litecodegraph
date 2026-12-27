@@ -5,6 +5,10 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+### Fixed
+- Rust methods from different specializations of the same trait now have
+  distinct IDs. Existing indexes rebuild once on the next index or watch run.
+
 ## 0.6.1 — 2026-12-27
 
 ### Fixed

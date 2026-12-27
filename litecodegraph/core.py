@@ -240,7 +240,8 @@ CREATE TABLE IF NOT EXISTS meta (
 # incrementally.  Schema migration (connect()) preserves rows
 # where valid, but merged trait methods / a lost `def file()`
 # cannot be reconstructed from an old DB — only reindexing can.
-ID_VERSION = "4"
+# 5 = Rust trait method IDs retain trait type arguments.
+ID_VERSION = "5"
 
 # Resolver/extraction semantics version, persisted as
 # meta.resolver_version.  Bump this whenever a change to
@@ -7247,6 +7248,13 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 text = text[len(kw):].strip()
         return [p.strip() for p in text.split("::") if p.strip()]
 
+    def trait_identity(node: Any) -> str:
+        """Keep arguments for method IDs, but resolve implements against the bare trait."""
+        text = node_text(src, node)
+        path = "::".join(path_segments(text))
+        arguments = node.child_by_field_name("type_arguments")
+        return path + (node_text(src, arguments) if arguments else "")
+
     def collect(node: Any, container: Optional[str] = None,
                 nested_scope: bool = False) -> None:
         nonlocal src
@@ -7284,7 +7292,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         if trait_segs:
                             child_container = (
                                 f"<{type_segs[-1]} as "
-                                f"{'::'.join(trait_segs)}>")
+                                f"{trait_identity(trait_node)}>")
                             pending_impls.append(
                                 (type_segs, trait_segs))
         elif node.type in ("trait_item", "enum_item", "type_item",
@@ -7962,9 +7970,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     node_text(src, type_node))
                 if not type_segs:
                     continue
-                trait_segs = path_segments(
-                    node_text(src, trait_node)) \
-                    if trait_node is not None else []
+                trait = trait_identity(trait_node) if trait_node is not None else None
                 methods = []
                 body = stmt.child_by_field_name("body")
                 if body is not None:
@@ -7976,7 +7982,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                                 methods.append(
                                     node_text(src, m_name))
                 impl_members.append(
-                    (type_segs[-1], trait_segs, methods))
+                    (type_segs[-1], trait, methods))
             elif stmt.type in ("function_item", "const_item",
                                "static_item"):
                 # Value-namespace item: shadows a value use
@@ -7985,16 +7991,13 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                 name_node = stmt.child_by_field_name("name")
                 if name_node is not None:
                     values.pop(node_text(src, name_node), None)
-        for type_name, trait_segs, methods in impl_members:
+        for type_name, trait, methods in impl_members:
             binding = types.get(type_name)
             if binding is not None and \
                     binding[0] == "local_type":
                 for method in methods:
-                    if trait_segs:
-                        qualified = (
-                            f"<{type_name} as "
-                            f"{'::'.join(trait_segs)}>"
-                            f"::{method}")
+                    if trait:
+                        qualified = f"<{type_name} as {trait}>::{method}"
                     else:
                         qualified = f"{type_name}::{method}"
                     binding[1].setdefault(method, []).append(
@@ -8403,7 +8406,7 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                         trait_segs = path_segments(
                             node_text(src, trait_node))
                         if trait_segs:
-                            self_trait = "::".join(trait_segs)
+                            self_trait = trait_identity(trait_node)
                             container = (f"<{self_type} as "
                                          f"{self_trait}>")
         elif node.type == "trait_item":

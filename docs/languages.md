@@ -437,7 +437,10 @@ not affect the capture and does not invalidate it).
   e.g. `file.py::Outer.Inner.deep`)
 - Go / Rust: `file.go::Type::Method`, `file.rs::Type::method`
 - Rust trait impls: `file.rs::<Type as Trait>::method` (distinct
-  from the inherent `file.rs::Type::method`)
+  from the inherent `file.rs::Type::method`). Trait arguments are
+  part of the method ID, so `<Widget as Convert<u8>>::get` and
+  `<Widget as Convert<u16>>::get` have separate source ranges.
+  The type still has one `implements` edge to the trait definition.
 - Module level: `file.py::@module` (synthetic sentinel; cannot
   collide with a real `def file()`)
 
