@@ -809,6 +809,15 @@ def _git_visible_paths(project_dir: str) -> Optional[set[str]]:
     executable, timeout, or other Git failure falls back to the normal
     filesystem walk instead of making indexing unavailable.
     """
+    # Git environment overrides can redirect this command to a different
+    # repository (for example, when called from a Git hook or wrapper).
+    # Always discover visibility from the project being indexed.
+    git_env = os.environ.copy()
+    for key in (
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX"):
+        git_env.pop(key, None)
     try:
         result = subprocess.run(
             ["git", "-C", project_dir,
@@ -817,7 +826,7 @@ def _git_visible_paths(project_dir: str) -> Optional[set[str]]:
              "ls-files", "--cached", "--others",
              "--exclude-standard", "-z"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            check=False, timeout=10)
+            check=False, timeout=10, env=git_env)
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode != 0:

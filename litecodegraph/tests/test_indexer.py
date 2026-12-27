@@ -8728,6 +8728,37 @@ def test_git_listing_disables_repo_configured_hooks(tmp_path, monkeypatch):
     assert captured["kwargs"].get("shell") is not True
 
 
+def test_index_ignores_foreign_git_environment(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    _init_git_project(project)
+    (project / ".gitignore").write_text("ignored.py\\n")
+    (project / "visible.py").write_text("def visible():\\n    return 1\\n")
+    (project / "ignored.py").write_text("def ignored():\\n    return 2\\n")
+
+    other_repo = tmp_path / "other-repo"
+    other_repo.mkdir()
+    _init_git_project(other_repo)
+    (other_repo / "foreign.py").write_text(
+        "def foreign_repo_symbol():\\n    return 3\\n")
+
+    import subprocess as _subprocess
+    _subprocess.run(
+        ["git", "-C", str(project), "add", ".gitignore", "visible.py"],
+        check=True, stdout=_subprocess.PIPE, stderr=_subprocess.PIPE)
+    _subprocess.run(
+        ["git", "-C", str(other_repo), "add", "foreign.py"],
+        check=True, stdout=_subprocess.PIPE, stderr=_subprocess.PIPE)
+
+    # These process-level overrides must not redirect the indexer's Git query.
+    monkeypatch.setenv("GIT_DIR", str(other_repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other_repo))
+
+    db_path = str(tmp_path / "index.db")
+    index_project(str(project), db_path, force=True)
+    assert _indexed_function_names(db_path) == {"visible"}
+
+
 def test_index_falls_back_when_git_is_unavailable(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
