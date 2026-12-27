@@ -257,7 +257,7 @@ ID_VERSION = "4"
 # after ID_VERSION reached "4", so pre-#41 DBs would never have
 # gained those edges incrementally).  1 = first persisted marker;
 # every DB built before it exists is treated as older.
-RESOLVER_VERSION = "2"
+RESOLVER_VERSION = "3"
 
 # Synthetic module-level node per file.  `@` cannot appear in an
 # identifier in any supported language, so file::@module can
@@ -2481,9 +2481,68 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                             # unresolved unless Widget is actually
                             # exported by a wildcard target.
                             callee_id = f"__wildcard__::{obj}.{callee}"
-            if callee_id:
-                caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::{MODULE_SENTINEL}"
-                edges.append((caller_id, callee_id, "calls"))
+        elif node.type == "decorator":
+            # A bare decorator is a reference too: @target and
+            # @module.target execute in the containing scope just
+            # like the function expression in @target(...). The
+            # call-expression visitor already handles parenthesized
+            # decorators, so only accept a bare identifier/attribute
+            # here to avoid duplicate edges.
+            expr = next((c for c in node.named_children
+                         if c.type in ("identifier", "attribute")), None)
+            if expr is not None:
+                raw = node_text(src, expr)
+                head = raw.split(".", 1)[0]
+                # These built-in descriptors are not project symbols.
+                # In particular, do not manufacture unresolved rows
+                # for the ubiquitous @property/@staticmethod forms.
+                if head not in ("property", "staticmethod",
+                                "classmethod"):
+                    if expr.type == "identifier":
+                        ref = resolve_reference(
+                            [raw], node.start_byte, deferred)
+                        if ref is _CONDITIONAL:
+                            callee_id = _unresolved_target(
+                                raw, "ambiguous_symbol")
+                        elif ref is not _USE_EXISTING:
+                            callee_id = (
+                                ref if ref is not None else
+                                _unresolved_target(raw, "missing_symbol"))
+                        elif raw in local_names:
+                            callee_id = resolve_bare(raw, container)
+                            if callee_id is None:
+                                callee_id = _unresolved_target(
+                                    raw, "missing_symbol")
+                        elif wildcard_imports:
+                            callee_id = f"__wildcard__::{raw}"
+                        else:
+                            callee_id = _unresolved_target(
+                                raw, "missing_symbol")
+                    else:
+                        obj_node = expr.child_by_field_name("object")
+                        attr_node = expr.child_by_field_name("attribute")
+                        obj = node_text(src, obj_node) if obj_node else ""
+                        attr = node_text(src, attr_node) if attr_node else ""
+                        ref = resolve_reference(
+                            obj.split(".") + [attr], node.start_byte,
+                            deferred, require_head_binding=True)
+                        if ref is _CONDITIONAL:
+                            callee_id = _unresolved_target(
+                                raw, "ambiguous_symbol")
+                        elif ref is not _USE_EXISTING:
+                            callee_id = (
+                                ref if ref is not None else
+                                _unresolved_target(raw, "missing_symbol"))
+                        else:
+                            handled, target = resolve_explicit_chain(
+                                obj, attr)
+                            callee_id = (
+                                target if handled and target is not None
+                                else _unresolved_target(
+                                    raw, "missing_symbol"))
+        if callee_id:
+            caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::{MODULE_SENTINEL}"
+            edges.append((caller_id, callee_id, "calls"))
         # Comprehension targets are scoped to the comprehension:
         # pop them inside, restore outer evidence afterwards
         # (walrus bindings to other names still merge out).
