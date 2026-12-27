@@ -5,6 +5,9 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+### Added
+- `codegraph doctor` checks index health and reports parser versions in text or JSON.
+
 ## 0.6.1 — 2026-12-27
 
 ### Fixed

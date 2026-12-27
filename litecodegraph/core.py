@@ -798,7 +798,7 @@ def _within_root(root_resolved: Path, candidate: Path) -> bool:
     return True
 
 
-def _index_completeness(conn: sqlite3.Connection) -> tuple:
+def _index_completeness(conn: sqlite3.Connection, *, strict: bool = False) -> tuple:
     """Persisted (complete, failed) from meta.
 
     complete is True/False for DBs indexed since completeness was
@@ -810,17 +810,27 @@ def _index_completeness(conn: sqlite3.Connection) -> tuple:
             "SELECT key, value FROM meta WHERE key IN "
             "('index_complete', 'index_failed')").fetchall())
     except sqlite3.Error:
+        if strict:
+            raise
         return None, []
+    # Doctor cannot certify an index using the legacy empty-list fallback.
+    raw = meta.get("index_failed")
+    if strict and (meta.get("index_complete") not in ("0", "1")
+                   or not isinstance(raw, str)):
+        return None, None
     if "index_complete" not in meta:
         return None, []
-    failed = []
     try:
-        parsed = json.loads(meta.get("index_failed") or "[]")
-        if isinstance(parsed, list):
-            failed = [str(p) for p in parsed]
-    except ValueError:
-        failed = []
-    return meta["index_complete"] == "1", failed
+        parsed = json.loads(raw or "")
+    except (ValueError, RecursionError):
+        parsed = None
+    complete = meta["index_complete"] == "1"
+    if strict:
+        if not isinstance(parsed, list) or not all(isinstance(p, str) for p in parsed):
+            return None, None
+        if complete and parsed:
+            return None, parsed
+    return complete, [str(p) for p in parsed] if isinstance(parsed, list) else []
 
 
 def _completeness_fields(conn: sqlite3.Connection) -> dict:
@@ -14119,12 +14129,77 @@ def query_explore(conn: sqlite3.Connection, symbol: Any = None,
     return _dumps(env) if as_json else _render_explore_text(env)
 
 
-def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
+def _graph_counts(conn: sqlite3.Connection) -> tuple:
     cur = conn.cursor()
     n_files = cur.execute("SELECT COUNT(*) FROM files").fetchone()[0]
     n_syms  = cur.execute("SELECT COUNT(*) FROM symbols WHERE kind != 'file'").fetchone()[0]
-    n_edges = cur.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
     edge_kinds = dict(cur.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind").fetchall())
+    return n_files, n_syms, sum(edge_kinds.values()), edge_kinds
+
+
+def diagnose_index(db_path: Optional[str] = None) -> dict:
+    """Inspect a snapshot without creating, migrating or rebuilding the index."""
+    result = dict(status="ok", error=None, db_path=db_path, project_root=None,
+                  schema_version=None, id_version=None, resolver_version=None,
+                  index_complete=None, index_failed=None, counts=None,
+                  edges_by_kind=None, foreign_key_violations=None)
+    try:
+        path, _ = _find_db_bound(db_path)
+        result["db_path"] = os.path.abspath(path)
+        conn = connect_readonly(path)
+        try:
+            conn.execute("BEGIN")
+            try:
+                healthy = conn.execute("PRAGMA quick_check").fetchone() == ("ok",)
+            except sqlite3.DatabaseError as exc:
+                result.update(status="broken", error=str(exc))
+                return result
+            if not healthy:
+                result.update(status="broken", error="SQLite quick check failed")
+                return result
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            # There is no numeric schema marker. Use the same layout
+            # check as the indexer's migration decision.
+            current = _is_current_schema(conn, tables)
+            result["schema_version"] = "current" if current else "legacy"
+            if "meta" in tables:
+                metadata = dict(conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN "
+                    "('project_root', 'id_version', 'resolver_version')"))
+                if any(v is not None and not isinstance(v, str) for v in metadata.values()):
+                    raise ValueError("Expected text in index metadata")
+                result.update(metadata)
+                result["index_complete"], result["index_failed"] = _index_completeness(
+                    conn, strict=True)
+            files, symbols, edges, kinds = _graph_counts(conn)
+            if any(not isinstance(k, str) for k in kinds):
+                raise ValueError("Expected text for edge kinds")
+            violations = sum(1 for _ in conn.execute("PRAGMA foreign_key_check"))
+            result.update(counts=dict(files=files, symbols=symbols, edges=edges),
+                          edges_by_kind=kinds, foreign_key_violations=violations)
+            if violations:
+                result.update(status="broken", error="Foreign key check failed")
+            elif (not current or result["id_version"] != ID_VERSION
+                  or result["resolver_version"] != RESOLVER_VERSION):
+                result.update(status="outdated", error="Version mismatch. Rebuild with "
+                              "codegraph index <project> --force")
+            elif not (result["project_root"] or "").strip() or result["index_complete"] is None:
+                result.update(status="unreadable", error="Missing or inconsistent index metadata")
+            elif result["index_complete"] is False:
+                result.update(status="incomplete", error="Some files could not be indexed")
+        finally:
+            conn.close()
+    except FileNotFoundError as exc:
+        result.update(status="missing", error=str(exc))
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        result.update(status="unreadable", error=str(exc))
+    return result
+
+
+def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
+    cur = conn.cursor()
+    n_files, n_syms, n_edges, edge_kinds = _graph_counts(conn)
     # Unresolved references are stored separately from edges;
     # report their count/reasons additively.  A legacy DB without
     # the table reports None (unknown), never zero.
