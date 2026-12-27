@@ -1240,30 +1240,30 @@ def test_python_bare_decorators_resolve_and_unknown_ones_stay_unresolved(
     unresolved, and built-in descriptors do not create phantom rows."""
     _, _, conn = _index_files(tmp_path, {
         "decorators.py": (
-            "def target(value):\\n"
-            "    return value\\n"),
+            "def target(value):\n"
+            "    return value\n"),
         "app.py": (
-            "from decorators import target\\n"
-            "import decorators as dec\\n"
-            "@target\\n"
-            "def decorated_function():\\n"
-            "    pass\\n"
-            "@dec.target\\n"
-            "class DecoratedClass:\\n"
-            "    pass\\n"
-            "@missing_decorator\\n"
-            "def unresolved_function():\\n"
-            "    pass\\n"
-            "class Container:\\n"
-            "    @target\\n"
-            "    def method(self):\\n"
-            "        pass\\n"
-            "    @property\\n"
-            "    def value(self):\\n"
-            "        return 1\\n"
-            "    @staticmethod\\n"
-            "    def helper():\\n"
-            "        pass\\n"),
+            "from decorators import target\n"
+            "import decorators as dec\n"
+            "@target\n"
+            "def decorated_function():\n"
+            "    pass\n"
+            "@dec.target\n"
+            "class DecoratedClass:\n"
+            "    pass\n"
+            "@missing_decorator\n"
+            "def unresolved_function():\n"
+            "    pass\n"
+            "class Container:\n"
+            "    @target\n"
+            "    def method(self):\n"
+            "        pass\n"
+            "    @property\n"
+            "    def value(self):\n"
+            "        return 1\n"
+            "    @staticmethod\n"
+            "    def helper():\n"
+            "        pass\n"),
     })
     calls = {(r[0], r[1]) for r in conn.execute(
         "SELECT from_id, to_id FROM edges WHERE kind='calls'")}
