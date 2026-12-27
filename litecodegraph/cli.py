@@ -15,6 +15,7 @@ from litecodegraph import __version__
 
 from litecodegraph.core import (
     default_db_path,
+    diagnose_index,
     connect_readonly,
     index_project,
     query_callers,
@@ -71,6 +72,20 @@ def _render_mermaid(env):
             kind = _mermaid_label(edge["kind"])
             lines.append(f"    {nodes[source]} -->|{kind}| {nodes[target]}")
     return "\n".join(lines)
+
+
+def _doctor_versions():
+    import platform
+    from importlib import metadata
+
+    versions = {"litecodegraph": __version__, "python": platform.python_version()}
+    for package in ("tree-sitter", "tree-sitter-python", "tree-sitter-javascript",
+                    "tree-sitter-typescript", "tree-sitter-go", "tree-sitter-rust"):
+        try:
+            versions[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            versions[package] = None
+    return versions
 
 
 def main():
@@ -160,6 +175,10 @@ def main():
     output.add_argument("--format", choices=["mermaid"],
                         help="Draw resolved edges on this page only, omitting unresolved references")
 
+    p = sub.add_parser("doctor", help="Check index health without modifying the database")
+    p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+
     # stats
     p = sub.add_parser("stats", help="Index statistics")
     p.add_argument("--db", help="Index DB path (default: DB bound to this project)")
@@ -192,6 +211,25 @@ def main():
     if not args.command:
         parser.print_help(sys.stderr)
         sys.exit(2)
+
+    if args.command == "doctor":
+        report = diagnose_index(args.db)
+        report["versions"] = _doctor_versions()
+        if args.json:
+            print(_dumps(report))
+        else:
+            for key, value in report.items():
+                if key == "error" and value is None:
+                    continue
+                if isinstance(value, dict):
+                    value = ", ".join(f"{k}={v}" for k, v in value.items()) or "none"
+                elif isinstance(value, list):
+                    value = ", ".join(value) or "none"
+                print(f"{key.replace('_', ' ').capitalize()}: "
+                      f"{value if value is not None else 'unknown'}")
+        if report["status"] != "ok":
+            sys.exit(1)
+        return
 
     # ── diff ──
     if args.command == "diff":
