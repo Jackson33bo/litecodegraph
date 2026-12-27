@@ -276,10 +276,11 @@ def test_watch_once_detects_change(tmp_path, monkeypatch):
     target.write_text("def alpha():\n    return 1\n")
     db_path = str(tmp_path / "w.db")
 
-    def edit_during_poll(_seconds):
-        target.write_text("def beta():\n    return 2\n")
-        later = _time.time() + 10
-        os.utime(target, (later, later))
+    def edit_during_poll(seconds):
+        if seconds == 0.2:
+            target.write_text("def beta():\n    return 2\n")
+            later = _time.time() + 10
+            os.utime(target, (later, later))
 
     monkeypatch.setattr(_time, "sleep", edit_during_poll)
     reindexes = watch_project(str(proj), db_path=db_path, interval=0.2,
@@ -1926,9 +1927,10 @@ def test_watch_same_mtime_same_size_edit_detected(tmp_path, monkeypatch):
     before = target.stat()
     db_path = str(tmp_path / "w.db")
 
-    def edit_during_poll(_seconds):
-        target.write_text("def omega():\n    return 1\n")
-        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    def edit_during_poll(seconds):
+        if seconds == 0.2:
+            target.write_text("def omega():\n    return 1\n")
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
 
     monkeypatch.setattr(_time, "sleep", edit_during_poll)
     reindexes = watch_project(str(proj), db_path=db_path, interval=0.2,
@@ -1948,8 +1950,9 @@ def test_watch_config_file_change_triggers_reindex(tmp_path, monkeypatch):
     go_mod.write_text("module demo\n")
     db_path = str(tmp_path / "w.db")
 
-    def edit_during_poll(_seconds):
-        go_mod.write_text("module demo\n\ngo 1.21\n")
+    def edit_during_poll(seconds):
+        if seconds == 0.2:
+            go_mod.write_text("module demo\n\ngo 1.21\n")
 
     monkeypatch.setattr(_time, "sleep", edit_during_poll)
     reindexes = watch_project(str(proj), db_path=db_path, interval=0.2,
@@ -8235,8 +8238,9 @@ def test_watch_commonjs_package_type(tmp_path, monkeypatch):
     })
     conn.close()
 
-    def edit_during_poll(_seconds):
-        (project / "nested/package.json").write_text('{"type":"module"}')
+    def edit_during_poll(seconds):
+        if seconds == 0.2:
+            (project / "nested/package.json").write_text('{"type":"module"}')
 
     monkeypatch.setattr(_time, "sleep", edit_during_poll)
     assert watch_project(str(project), db, interval=0.2, once=True, quiet=True) == 1
@@ -8286,7 +8290,8 @@ def test_js_commonjs_opaque_namespace_mutation(tmp_path, mutate):
 
 
 def _watch_commonjs_transition(project, db, monkeypatch, change):
-    monkeypatch.setattr("time.sleep", lambda _: change())
+    monkeypatch.setattr(
+        "time.sleep", lambda seconds: change() if seconds == 0.1 else None)
     assert watch_project(str(project), db, interval=0.1, once=True, quiet=True) == 1
     conn = connect(db)
     try:
@@ -8473,6 +8478,27 @@ def test_index_respects_gitignore_for_untracked_source(tmp_path):
     assert _indexed_function_names(db_path) == {"visible"}
 
 
+def test_git_listing_disables_repo_configured_hooks(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return type("Result", (), {"returncode": 0,
+                                   "stdout": b"tracked.py\\0"})()
+
+    monkeypatch.setattr(core.subprocess, "run", fake_run)
+    assert core._git_visible_paths(str(project)) == {"tracked.py"}
+    args = captured["args"]
+    assert args[0:2] == ["git", "-C"]
+    assert args[2:4] == ["-c", "core.fsmonitor=false"]
+    assert args[4:6] == ["-c", "core.untrackedCache=false"]
+    assert args[6] == "ls-files"
+    assert captured["kwargs"].get("shell") is not True
+
+
 def test_index_falls_back_when_git_is_unavailable(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
@@ -8486,6 +8512,56 @@ def test_index_falls_back_when_git_is_unavailable(tmp_path, monkeypatch):
     db_path = str(tmp_path / "index.db")
     index_project(str(project), db_path, force=True)
     assert _indexed_function_names(db_path) == {"fallback_visible"}
+
+
+def test_index_does_not_recurse_into_nested_git_repositories(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _init_git_project(project)
+    (project / "visible.py").write_text("def visible():\\n    return 1\\n")
+    nested = project / "nested"
+    nested.mkdir()
+    _init_git_project(nested)
+    (nested / "hidden.py").write_text("def nested_hidden():\\n    return 2\\n")
+    import subprocess as _subprocess
+    _subprocess.run(["git", "-C", str(project), "add", "visible.py"],
+                    check=True, stdout=_subprocess.PIPE,
+                    stderr=_subprocess.PIPE)
+
+    db_path = str(tmp_path / "nested.db")
+    index_project(str(project), db_path, force=True)
+    assert _indexed_function_names(db_path) == {"visible"}
+
+
+def test_index_does_not_recurse_into_git_submodules(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _init_git_project(project)
+    source = tmp_path / "submodule-source"
+    source.mkdir()
+    _init_git_project(source)
+    (source / "hidden.py").write_text("def submodule_hidden():\\n    return 2\\n")
+    (project / "visible.py").write_text("def visible():\\n    return 1\\n")
+    import subprocess as _subprocess
+    _subprocess.run(["git", "-C", str(source), "add", "hidden.py"],
+                    check=True, stdout=_subprocess.PIPE,
+                    stderr=_subprocess.PIPE)
+    _subprocess.run(
+        ["git", "-c", "user.name=Litecodegraph Tests",
+         "-c", "user.email=tests@example.invalid", "-C", str(source),
+         "commit", "-m", "submodule fixture"],
+        check=True, stdout=_subprocess.PIPE, stderr=_subprocess.PIPE)
+    _subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "-C", str(project),
+         "submodule", "add", str(source), "deps/submodule"],
+        check=True, stdout=_subprocess.PIPE, stderr=_subprocess.PIPE)
+    _subprocess.run(["git", "-C", str(project), "add", "visible.py"],
+                    check=True, stdout=_subprocess.PIPE,
+                    stderr=_subprocess.PIPE)
+
+    db_path = str(tmp_path / "submodule.db")
+    index_project(str(project), db_path, force=True)
+    assert _indexed_function_names(db_path) == {"visible"}
 
 
 def test_watch_snapshot_ignores_venv_and_gitignored_changes(tmp_path, monkeypatch):
@@ -8505,11 +8581,12 @@ def test_watch_snapshot_ignores_venv_and_gitignored_changes(tmp_path, monkeypatc
                      "visible.py"], check=True, stdout=_subprocess.PIPE,
                     stderr=_subprocess.PIPE)
 
-    def change_excluded_files(_seconds):
-        (project / "ignored.py").write_text(
-            "def ignored_changed():\n    return 4\n")
-        (env / "site.py").write_text(
-            "def environment_changed():\n    return 5\n")
+    def change_excluded_files(seconds):
+        if seconds == 0.1:
+            (project / "ignored.py").write_text(
+                "def ignored_changed():\n    return 4\n")
+            (env / "site.py").write_text(
+                "def environment_changed():\n    return 5\n")
 
     monkeypatch.setattr(_time, "sleep", change_excluded_files)
     db_path = str(tmp_path / "watch.db")
