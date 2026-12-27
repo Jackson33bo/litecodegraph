@@ -730,6 +730,65 @@ def test_old_db_auto_force_reindex():
     assert version is not None and version[0] == "4"
 
 
+def test_old_db_without_resolver_version_rebuilds_once(tmp_path):
+    """R01: a populated DB with a missing or mismatched
+    resolver_version marker (e.g. built before literal relative
+    require() edges existed, when id_version was already "4")
+    is force-reindexed once on the next incremental index, so
+    it converges to the current resolver's graph; the marker
+    is persisted with the rebuild, so a second no-change index
+    does not rebuild again."""
+    for case in ("missing", "mismatch"):
+        proj = tmp_path / case / "proj"; proj.mkdir(parents=True)
+        (proj / "lib.js").write_text(
+            "export function run() { return 1; }\n")
+        (proj / "app.js").write_text(
+            'const { run } = require("./lib.js");\n'
+            "function main() { return run(); }\n")
+        db = str(tmp_path / case / "t.db")
+        index_project(str(proj), db, force=True)
+        conn = connect(db)
+        marker = conn.execute(
+            "SELECT value FROM meta "
+            "WHERE key = 'resolver_version'").fetchone()
+        assert marker is not None and marker[0], marker
+        # Simulate the older resolver's DB: the require() edge
+        # was never emitted, a stale symbol lingers, and the
+        # marker is absent (pre-marker DB) or older.
+        conn.execute("DELETE FROM edges")
+        conn.execute(
+            "INSERT INTO symbols (id, name, kind, file, "
+            "line_start, line_end) VALUES ('app.js::ghost', "
+            "'ghost', 'function', 'app.js', 1, 1)")
+        if case == "missing":
+            conn.execute(
+                "DELETE FROM meta WHERE key = 'resolver_version'")
+        else:
+            conn.execute(
+                "UPDATE meta SET value = '0' "
+                "WHERE key = 'resolver_version'")
+        conn.commit(); conn.close()
+        # Incremental index (no force flag) rebuilds once and
+        # converges: require() edge present, ghost gone.
+        result = index_project(str(proj), db)
+        assert result["indexed"] == 2, result
+        conn = connect(db)
+        edges = _all_edges(conn)
+        ids = {r[0] for r in conn.execute("SELECT id FROM symbols")}
+        marker = conn.execute(
+            "SELECT value FROM meta "
+            "WHERE key = 'resolver_version'").fetchone()
+        conn.close()
+        assert ("app.js::main", "lib.js::run", "calls",
+                "app.js") in edges, edges
+        assert "app.js::ghost" not in ids, ids
+        assert marker is not None and marker[0] != "0", marker
+        # Second no-change index: no rebuild, stable generation.
+        again = index_project(str(proj), db)
+        assert again["indexed"] == 0, again
+        assert again["generation"] == result["generation"], again
+
+
 def test_explicit_container_mismatch_no_fallback():
     """self/this/ClassName naming a container without the method must
     not fall back to a unique unrelated definition (Py/JS/Rust)."""
@@ -3054,6 +3113,99 @@ def test_go_external_and_ambiguous_package_unresolved(tmp_path):
     assert not any(f == "main.go::main" for f, _t, _k, _o in edges)
 
 
+def test_go_external_spelling_collision_never_promotes(tmp_path):
+    """G01: a Go external import path that spells a local symbol
+    ID (`import ext "utils.go"` beside a local utils.go::Compute)
+    is unresolved external and must never promote into a
+    fabricated edge, same-run or later.  The same holds for
+    stored ambiguous/unknown_receiver/incomplete_index rows and
+    for missing_* rows without candidate provenance, whatever
+    their raw spelling coincides with; a missing_* row with
+    candidate provenance for the same raw does promote."""
+    proj, db, conn = _index_files(tmp_path, {
+        "go.mod": "module example.com/demo\n",
+        "utils.go": "package utils\n\n"
+                    "func Compute() int { return 1 }\n",
+        "main.go": (
+            "package main\n\n"
+            'import ext "utils.go"\n\n'
+            "func main() { ext.Compute() }\n"),
+    })
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    promotable = conn.execute(
+        "SELECT promotable FROM unresolved_edges").fetchall()
+    _assert_no_dangling(conn)
+    assert not any(t == "utils.go::Compute"
+                   for _f, t, _k, _o in edges), edges
+    assert ("main.go::main", "utils.go::Compute", "calls",
+            "external", "main.go") in unresolved, unresolved
+    assert promotable == [(0,)], promotable
+    # Stored rows for every never-promote reason, plus missing_*
+    # without candidate provenance, all spelling the existing
+    # symbol ID: a reindex must leave every one unresolved.
+    for reason in ("ambiguous_symbol", "unknown_receiver",
+                   "incomplete_index", "missing_module",
+                   "missing_symbol"):
+        conn.execute(
+            "INSERT INTO unresolved_edges (from_id, raw_target, "
+            "kind, reason, owner_file, promotable) "
+            "VALUES ('main.go::main', 'utils.go::Compute', "
+            "'calls', ?, 'main.go', 0)", (reason,))
+    # Positive control: same raw, eligible reason, candidate
+    # provenance (a different kind, so it is a distinct row).
+    conn.execute(
+        "INSERT INTO unresolved_edges (from_id, raw_target, "
+        "kind, reason, owner_file, promotable) "
+        "VALUES ('main.go::main', 'utils.go::Compute', "
+        "'extends', 'missing_symbol', 'main.go', 1)")
+    conn.commit(); conn.close()
+    result = index_project(str(proj), db)
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert result["unresolved_promoted"] == 1, result
+    assert ("main.go::main", "utils.go::Compute", "extends",
+            "main.go") in edges, edges
+    assert not any(k == "calls" for _f, _t, k, _o in edges), edges
+    for reason in ("external", "ambiguous_symbol",
+                   "unknown_receiver", "incomplete_index",
+                   "missing_module", "missing_symbol"):
+        assert ("main.go::main", "utils.go::Compute", "calls",
+                reason, "main.go") in unresolved, unresolved
+
+
+def test_missing_candidate_promotes_when_target_appears(tmp_path):
+    """Legitimate restoration still promotes: an explicit JS
+    import of a missing file stores a missing_module row with
+    candidate provenance (core.js::calc); when core.js appears
+    and dependency invalidation is prevented, promotion — not
+    re-extraction of the importer — restores the edge."""
+    proj, db, conn = _index_files(tmp_path, {
+        "app.js": ('import { calc } from "./core.js";\n'
+                   "export function run() { return calc(); }\n"),
+    })
+    rows = conn.execute(
+        "SELECT raw_target, reason, promotable "
+        "FROM unresolved_edges").fetchall()
+    assert rows == [("core.js::calc", "missing_module", 1)], rows
+    conn.execute("UPDATE meta SET value = '[]' "
+                 "WHERE key = 'deps:app.js'")
+    conn.commit(); conn.close()
+    (proj / "core.js").write_text(
+        "export function calc() { return 1; }\n")
+    result = index_project(str(proj), db)
+    conn = connect(db)
+    edges, unresolved = _all_edges(conn), _unresolved(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert result["indexed"] == 1, result  # core.js only
+    assert result["unresolved_promoted"] == 1, result
+    assert ("app.js::run", "core.js::calc", "calls",
+            "app.js") in edges, edges
+    assert unresolved == set(), unresolved
+
+
 def _graph_tables(db_path):
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -3073,6 +3225,60 @@ def _graph_tables(db_path):
         }
     finally:
         conn.close()
+
+
+def test_comment_separated_reexport_invalidates_facade(tmp_path):
+    """R02: re-export dependency discovery comes from the syntax
+    tree, not a regex requiring `from\\s+`.  A comment between
+    `from` and the specifier (`export {calc} from /*c*/
+    "./core.js"`, named and star forms) still records the
+    facade's dependency on core.js, so retargeting core.js
+    invalidates the facades and their importers transitively
+    and incremental tables equal a force index.  (With the old
+    regex the facades had no deps and kept stale edges to the
+    previous implementation.)"""
+    proj, db, conn = _index_files(tmp_path, {
+        "impl1.js": "export function calc() { return 1; }\n",
+        "impl2.js": "export function calc() { return 2; }\n",
+        "core.js": 'export { calc } from "./impl1.js";\n',
+        "facade.js": ('export { calc } from /* comment */ '
+                      '"./core.js";\n'),
+        "barrel.js": 'export * from /*c*/ "./core.js";\n',
+        "app.js": ('import { calc } from "./facade.js";\n'
+                   "export function run() { return calc(); }\n"),
+        "app2.js": ('import { calc } from "./barrel.js";\n'
+                    "export function run2() { return calc(); }\n"),
+    })
+    deps = dict(conn.execute(
+        "SELECT key, value FROM meta WHERE key IN "
+        "('deps:facade.js', 'deps:barrel.js')").fetchall())
+    edges = _all_edges(conn)
+    conn.close()
+    assert json.loads(deps["deps:facade.js"]) == ["core.js"], deps
+    assert json.loads(deps["deps:barrel.js"]) == ["core.js"], deps
+    assert ("app.js::run", "impl1.js::calc", "calls",
+            "app.js") in edges, edges
+    assert ("app2.js::run2", "impl1.js::calc", "calls",
+            "app2.js") in edges, edges
+    # Retarget the re-export chain; neither facade nor importer
+    # changes, so only dependency invalidation can move them.
+    (proj / "core.js").write_text(
+        'export { calc } from "./impl2.js";\n')
+    result = index_project(str(proj), db)
+    assert result["invalidated"] >= 4, result
+    conn = connect(db)
+    edges = _all_edges(conn)
+    _assert_no_dangling(conn)
+    conn.close()
+    assert ("app.js::run", "impl2.js::calc", "calls",
+            "app.js") in edges, edges
+    assert ("app2.js::run2", "impl2.js::calc", "calls",
+            "app2.js") in edges, edges
+    assert not any(t == "impl1.js::calc"
+                   for _f, t, _k, _o in edges), edges
+    force_db = str(tmp_path / "force.db")
+    index_project(str(proj), force_db, force=True)
+    assert _graph_tables(db) == _graph_tables(force_db)
 
 
 def test_incremental_equals_force_across_edit_sequence(tmp_path):
@@ -7066,6 +7272,109 @@ def test_show_explore_incomplete_index_signalled(tmp_path):
     conn.close()
 
 
+def test_explore_distinguishes_calls_from_inheritance(tmp_path, monkeypatch):
+    (tmp_path / "demo.py").write_text(
+        "class Base: pass\n"
+        "class Child(Base): pass\n"
+        "def build(): return Base()\n"
+    )
+    db_path = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db_path)
+    monkeypatch.chdir(tmp_path)
+    conn = connect_readonly(db_path)
+    try:
+        env = json.loads(query_explore(conn, "Base", as_json=True, depth=1))
+        neighbours = {sym["id"]: sym for sym in env["symbols"]}
+        child = neighbours["demo.py::Child"]
+        assert child["relation"] == "subclass"
+        assert child["relations"] == [{"direction": "incoming", "kind": "extends"}]
+        build = neighbours["demo.py::build"]
+        assert build["relation"] == "caller"
+        callers = json.loads(query_callers(conn, "Base", as_json=True))
+        assert {sym["id"] for sym in env["symbols"] if sym["relation"] == "caller"} == \
+            set(callers["callers"][0]["callers"]) == {"demo.py::build"}
+        text = query_explore(conn, "Base", depth=1)
+        assert "[subclass d1] demo.py::Child" in text
+        assert "[caller d1] demo.py::build" in text
+
+        env = json.loads(query_explore(conn, "Child", as_json=True, depth=1))
+        base, = env["symbols"]
+        assert base["id"] == "demo.py::Base"
+        assert base["relation"] == "superclass"
+        assert base["relations"] == [{"direction": "outgoing", "kind": "extends"}]
+        assert "[superclass d1] demo.py::Base" in query_explore(conn, "Child", depth=1)
+    finally:
+        conn.close()
+
+
+def test_cli_explore_mermaid(tmp_path, monkeypatch, capsys):
+    from litecodegraph.cli import main as cli_main
+
+    (tmp_path / "demo.py").write_text(
+        "class Base: pass\n"
+        "class Child(Base): pass\n"
+        "def build(): return Base()\n"
+    )
+    db = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db)
+    monkeypatch.chdir(tmp_path)
+
+    def diagram(*extra):
+        monkeypatch.setattr(sys, "argv", [
+            "codegraph", "explore", "Base", "--db", db,
+            "--format", "mermaid", *extra])
+        cli_main()
+        return capsys.readouterr().out
+
+    assert diagram() == (
+        'flowchart LR\n'
+        '    n0["demo.py::Base"]\n'
+        '    n1["demo.py::Child"]\n'
+        '    n2["demo.py::build"]\n'
+        '    n1 -->|extends| n0\n'
+        '    n2 -->|calls| n0\n'
+    )
+    limited = diagram("--max-symbols", "1")
+    assert "truncated" in limited
+    assert "build" not in limited and "calls" not in limited
+    assert "extends" in limited
+
+
+def test_mermaid_label_escaping():
+    from litecodegraph.cli import _mermaid_label
+
+    assert _mermaid_label('Convert<u8>["x"]()\n') == (
+        "Convert#60;u8#62;#91;#34;x#34;#93;#40;#41; ")
+
+
+def test_explore_keeps_multiple_kinds_for_the_same_neighbour(tmp_path):
+    (tmp_path / "demo.py").write_text(
+        "class Base: pass\nclass Child(Base): pass\n")
+    db_path = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db_path)
+    conn = connect(db_path)
+    try:
+        conn.execute("INSERT INTO edges VALUES (?, ?, ?, ?)",
+                     ("demo.py::Child", "demo.py::Base", "implements", "demo.py"))
+        conn.commit()
+
+        env = json.loads(query_explore(conn, "Base", as_json=True, depth=1))
+        child, = env["symbols"]
+        assert child["id"] == "demo.py::Child"
+        assert child["relation"] == "mixed"
+        assert child["paths"] == 2
+        assert child["relations"] == [
+            {"direction": "incoming", "kind": "extends"},
+            {"direction": "incoming", "kind": "implements"},
+        ]
+        assert env["coverage"]["symbols_total"] == 1
+        assert env["coverage"]["edges_total"] == 2
+        assert "[subclass, incoming implements d1] demo.py::Child" in \
+            query_explore(conn, "Base", depth=1)
+    finally:
+        conn.close()
+
+
 def test_mcp_show_explore_tools(tmp_path, monkeypatch):
     import litecodegraph.mcp as mcp
     proj, db, conn = _hub_project(tmp_path, n_callers=2)
@@ -7112,6 +7421,54 @@ def test_mcp_show_explore_tools(tmp_path, monkeypatch):
         {"symbol": "hub", "db": str(tmp_path / "nope.db")})
     assert is_error and env["error"]["code"] == \
         "INDEX_NOT_FOUND", env
+
+
+@pytest.mark.parametrize(("tool", "argument", "empty_result"), [
+    ("codegraph_callers", "symbol", "No callers found."),
+    ("codegraph_blast", "target", "1-hop: (none)"),
+])
+def test_mcp_distinguishes_missing_targets_from_no_callers(
+    tmp_path, tool, argument, empty_result,
+):
+    import litecodegraph.mcp as mcp
+
+    (tmp_path / "mod.py").write_text("def untouched():\n    pass\n")
+    db_path = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db_path)
+
+    def call(target):
+        return mcp._handle_message({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": {
+                "db": db_path, argument: target,
+            }},
+        })["result"]
+
+    missing = call("unknown_symbol")
+    assert missing["isError"] is True
+    assert "unknown_symbol" in missing["content"][0]["text"]
+
+    known = call("untouched")
+    assert known["isError"] is False
+    assert empty_result in known["content"][0]["text"]
+
+
+def test_mcp_blast_accepts_a_file_and_search_accepts_no_matches(tmp_path):
+    import litecodegraph.mcp as mcp
+
+    (tmp_path / "mod.py").write_text("# No declarations.\n")
+    db_path = str(tmp_path / "index.db")
+    index_project(str(tmp_path), db_path)
+
+    text, is_error = mcp._handle_tool("codegraph_blast", {
+        "db": db_path, "target": "mod.py",
+    })
+    assert not is_error and "1-hop: (none)" in text
+
+    text, is_error = mcp._handle_tool("codegraph_search", {
+        "db": db_path, "query": "unknown_symbol",
+    })
+    assert not is_error and "unknown_symbol" in text
 
 
 def test_cli_show_explore_json_and_exit_codes(
@@ -7775,3 +8132,367 @@ def test_cli_help_documents_every_argument(cmd, text, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         cli_main()
     assert text in capsys.readouterr().out
+
+
+def test_js_commonjs_exports(tmp_path):
+    fixture = os.path.join(os.path.dirname(FIXTURES), "demo_commonjs")
+    db = str(tmp_path / "commonjs.db")
+    index_project(str(fixture), db, force=True)
+    conn = connect(db)
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {
+        ("app.js::callDirect", "direct.js::double"),
+        ("app.js::callRenamed", "named.js::square"),
+        ("app.js::callNamed", "named.js::square"),
+        ("app.js::callProperty", "named.js::square"),
+        ("app.js::callDefault", "named.js::square"),
+        ("app.js::constructWidget", "widget.js::Widget"),
+        ("app.js::callCombined", "combined.js::primary"),
+        ("app.js::callCombined", "combined.js::secondary"),
+        ("app.js::callDefaultProperty", "combined.js::secondary"),
+    }
+
+
+@pytest.mark.parametrize("source", [
+    "function f() {} exports[name] = f;",
+    "function f() {} exports.run = f; module.exports = f;",
+    "function f() {} module.exports = f; exports.run = f;",
+    "function f() {} module.exports = f; module.exports = {};",
+    "function f() {} const exports = {}; exports.run = f;",
+    "function f() {} const module = {}; module.exports = f;",
+    "function f() {} function init(exports) { exports.run = f; }",
+    "function f() {} exports.run = make();",
+    "function f() {} module.exports = make();",
+    "function f() {} exports.run = f; f = make();",
+    "function f() {} var f = make(); exports.run = f;",
+    "function f() {} if (condition) exports.run = f;",
+    "function f() {} exports.run = f; const alias = exports; alias.run = make();",
+    "function f() {} module.exports = f; Object.assign(module.exports, {run: f});",
+    "const f = 1; exports.run = f;",
+    "exports.run = f; const f = () => {};",
+    "function f() {} exports.run = f; exports.run = make();",
+    "function f() {} exports.run = f; export {f};",
+    "function f() {} exports.run = f; await 0;",
+    "function f() {} exports.run = f; void import.meta;",
+    "function f() {} function other() {} "
+    "Object.defineProperty(Object.prototype, 'run', {value: other}); exports.run = f;",
+])
+def test_js_commonjs_uncertain_exports(tmp_path, source):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": source,
+        "app.js": "const lib = require('./lib'); "
+                  "const {run} = require('./lib'); "
+                  "lib(); lib.run(); run(); lib.default();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+def test_js_commonjs_incremental_exports(tmp_path):
+    project, db, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {}\n",
+        "app.js": "const lib = require('./lib'); "
+                  "function direct() { lib(); } "
+                  "function named() { lib.run(); }",
+    })
+    def users():
+        return {f for f, t in _edges_and_ids(conn)[0] if t == "lib.js::run"}
+    assert not users()
+    for source, caller in (
+            ("function run() {} exports.run = run;", "named"),
+            ("function run() {} module.exports = run;", "direct")):
+        (project / "lib.js").write_text(source)
+        index_project(str(project), db)
+        assert users() == {"app.js::" + caller}
+    (project / "lib.js").write_text("function run() {}")
+    index_project(str(project), db)
+    assert not users()
+    conn.close()
+
+
+def test_js_commonjs_esm_package_boundary(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "package.json": '{"type":"commonjs"}',
+        "nested/package.json": '{"type":"module"}',
+        "nested/lib.js": "function f() {} module.exports = f;",
+        "nested/child/package.json": '{"type":"commonjs"}',
+        "nested/child/lib.js": "function f() {} module.exports = f;",
+        "nested/app.js": "const child = require('./child/lib'); child();",
+        "app.js": "const lib = require('./nested/lib'); "
+                  "const child = require('./nested/child/lib'); "
+                  "lib(); child();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::@module", "nested/child/lib.js::f")}
+
+
+@pytest.mark.parametrize("mutate", [
+    "lib.run = other;",
+    "lib['run'] = other;",
+    "delete lib.run;",
+    "const alias = lib; alias.run = other;",
+    "Object.assign(lib, {run: other});",
+    "require('./lib.js').run = other;",
+])
+def test_js_commonjs_mutable_namespace(tmp_path, mutate):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {} exports.run = run;",
+        "safe.js": "function run() {} exports.run = run;",
+        "app.js": "const lib = require('./lib'); "
+                  "const safe = require('./safe'); "
+                  "function other() {} " + mutate +
+                  "const {run} = require('./lib.js'); "
+                  "function use() { lib.run(); run(); safe.run(); }",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::use", "safe.js::run")}
+
+
+@pytest.mark.parametrize("mutate", [
+    "require(__filename).run = other;",
+    "require.cache[__filename].exports.run = other;",
+    "require('./lib').run = other;",
+])
+def test_js_commonjs_wrapper_require_mutations(tmp_path, mutate):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {} function other() {} "
+                  "exports.run = run; " + mutate,
+        "app.js": "const lib = require('./lib'); lib.run();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+def test_js_commonjs_incremental_package_type(tmp_path):
+    project, db, conn = _index_files(tmp_path, {
+        "package.json": '{"type":"commonjs"}',
+        "nested/lib.js": "function f() {} module.exports = f;",
+        "caller/package.json": '{"type":"commonjs"}',
+        "caller/app.js": "const f = require('../nested/lib'); f();",
+    })
+    conn.close()
+
+    def calls():
+        current = connect(db)
+        result = _edges_and_ids(current)[0]
+        current.close()
+        return result
+
+    edge = {("caller/app.js::@module", "nested/lib.js::f")}
+    assert calls() == edge
+    (project / "package.json").write_text('{"type":"module"}')
+    index_project(str(project), db)
+    assert not calls()
+    nested = project / "nested/package.json"
+    nested.write_text('{"type":"commonjs"}')
+    index_project(str(project), db)
+    assert calls() == edge
+    nested.unlink()
+    index_project(str(project), db)
+    assert not calls()
+    (project / "package.json").unlink()
+    index_project(str(project), db)
+    assert calls() == edge
+
+
+def test_watch_commonjs_package_type(tmp_path, monkeypatch):
+    import time as _time
+    project, db, conn = _index_files(tmp_path, {
+        "nested/package.json": '{"type":"commonjs"}',
+        "nested/lib.js": "function f() {} module.exports = f;",
+        "app.js": "const f = require('./nested/lib'); f();",
+    })
+    conn.close()
+
+    def edit_during_poll(_seconds):
+        (project / "nested/package.json").write_text('{"type":"module"}')
+
+    monkeypatch.setattr(_time, "sleep", edit_during_poll)
+    assert watch_project(str(project), db, interval=0.2, once=True, quiet=True) == 1
+    conn = connect(db)
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+def test_js_commonjs_literal_dependency(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "helper.js": "function work() {} module.exports = work;",
+        "lib.js": "const helper = require('./helper'); "
+                  "function run() { helper(); } exports.run = run;",
+        "app.js": "const lib = require('./lib'); lib.run();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::@module", "lib.js::run"),
+                     ("lib.js::run", "helper.js::work")}
+
+
+@pytest.mark.parametrize("esm", ["export {}", "void import.meta", "await 0"])
+def test_js_commonjs_mixed_importer(tmp_path, esm):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "function f() {} module.exports = f;",
+        "app.js": "const f = require('./lib'); function use() { f(); } " + esm,
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+@pytest.mark.parametrize("mutate", [
+    r"l\u0069b.run = other;",
+    "eval('lib.run = other');",
+])
+def test_js_commonjs_opaque_namespace_mutation(tmp_path, mutate):
+    _, _, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {} exports.run = run;",
+        "app.js": "const lib = require('./lib'); function other() {} " +
+                  mutate + " lib.run();",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert not calls
+
+
+def _watch_commonjs_transition(project, db, monkeypatch, change):
+    monkeypatch.setattr("time.sleep", lambda _: change())
+    assert watch_project(str(project), db, interval=0.1, once=True, quiet=True) == 1
+    conn = connect(db)
+    try:
+        return _edges_and_ids(conn)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("linked", ["app.js", "lib.js"])
+def test_watch_commonjs_source_link(tmp_path, monkeypatch, linked):
+    project, db, conn = _index_files(tmp_path, {
+        "lib.js": "function run() {} exports.run = run;",
+        "app.js": "const lib = require('./lib'); function use() { lib.run(); }",
+    })
+    edge = ("app.js::use", "lib.js::run")
+    assert edge in _edges_and_ids(conn)[0]
+    conn.close()
+    source = project / linked
+    other = project / "other"
+    other.mkdir()
+    (other / "package.json").write_text('{"type":"module"}')
+    backing = other / linked
+    shutil.copy2(source, backing)
+    link = project / "temp-link"
+    try:
+        link.symlink_to(backing)
+    except OSError:
+        pytest.skip("symlinks not supported here")
+
+    # The bytes, size and mtime of the followed file never change.
+    edges, ids = _watch_commonjs_transition(
+        project, db, monkeypatch, lambda: link.replace(source))
+    assert edge not in edges
+    assert set(edge) <= ids
+
+    def restore():
+        source.unlink()
+        shutil.copy2(backing, source)
+
+    edges, _ = _watch_commonjs_transition(project, db, monkeypatch, restore)
+    assert edge in edges
+
+
+def test_js_commonjs_does_not_disable_linked_es_exports(tmp_path):
+    project, db, conn = _index_files(tmp_path, {
+        "lib.js": "export function run() {}",
+        "app.js": "const {run} = require('./linked'); function use() { run(); }",
+    })
+    conn.close()
+    try:
+        (project / "linked.js").symlink_to(project / "lib.js")
+    except OSError:
+        pytest.skip("symlinks not supported here")
+    index_project(str(project), db)
+    conn = connect(db)
+    edges, ids = _edges_and_ids(conn)
+    conn.close()
+    assert "linked.js::run" in ids
+    assert ("app.js::use", "linked.js::run") in edges
+
+
+@pytest.mark.parametrize("kind", ["outside-link", "inside-link", "broken-link",
+                                  "directory", "invalid-type", "invalid-json", "non-json-number"])
+def test_watch_commonjs_opaque_manifest(tmp_path, monkeypatch, kind):
+    project, db, conn = _index_files(tmp_path, {
+        "package.json": '{"type":"commonjs"}',
+        "feature/lib.js": "function run() {} module.exports = run;",
+        "app.js": "const f = require('./feature/lib'); f();",
+    })
+    edge = ("app.js::@module", "feature/lib.js::run")
+    assert edge in _edges_and_ids(conn)[0]
+    conn.close()
+    manifest = project / "feature/package.json"
+    if kind.endswith("-link"):
+        target = (project if kind == "inside-link" else tmp_path) / "manifest"
+        if kind != "broken-link":
+            target.write_text('{"type":"commonjs"}')
+        link = tmp_path / "manifest-link"
+        try:
+            link.symlink_to(target)
+        except OSError:
+            pytest.skip("symlinks not supported here")
+        change = lambda: link.replace(manifest)
+    elif kind == "directory":
+        change = manifest.mkdir
+    else:
+        text = {"invalid-type": '{"type":"unknown"}', "invalid-json": "{",
+                "non-json-number": '{"value":NaN}'}[kind]
+        change = lambda: manifest.write_text(text)
+
+    edges, ids = _watch_commonjs_transition(project, db, monkeypatch, change)
+    assert edge not in edges
+    assert set(edge) <= ids
+    edges, _ = _watch_commonjs_transition(
+        project, db, monkeypatch,
+        manifest.rmdir if kind == "directory" else manifest.unlink)
+    assert edge in edges
+
+
+def test_watch_commonjs_manifest_permissions(tmp_path, monkeypatch):
+    project, db, conn = _index_files(tmp_path, {
+        "nested/package.json": '{"type":"commonjs"}',
+        "nested/app.js": "const f = require('../lib'); f();",
+        "lib.js": "function run() {} module.exports = run;",
+    })
+    conn.close()
+    manifest = project / "nested/package.json"
+    mode = manifest.stat().st_mode
+    manifest.chmod(0)
+    try:
+        if os.access(manifest, os.R_OK):
+            pytest.skip("cannot make a file unreadable on this platform")
+        edge = ("nested/app.js::@module", "lib.js::run")
+        edges, _ = _watch_commonjs_transition(
+            project, db, monkeypatch, lambda: manifest.chmod(mode))
+        assert edge in edges
+        edges, ids = _watch_commonjs_transition(
+            project, db, monkeypatch, lambda: manifest.chmod(0))
+        assert edge not in edges
+        assert set(edge) <= ids
+    finally:
+        manifest.chmod(mode)
+
+
+def test_js_commonjs_does_not_hide_es_module_namespace(tmp_path):
+    _, _, conn = _index_files(tmp_path, {
+        "pkg/package.json": '{"type":"module"}',
+        "pkg/lib.js": "const module = {exports: {}}; "
+                      "export function real() {return 19;} module.exports.run = real;",
+        "app.js": "const api = require('./pkg/lib.js'); "
+                  "function call() {return api.real();} function absent() {api.run();}",
+    })
+    calls, _ = _edges_and_ids(conn)
+    conn.close()
+    assert calls == {("app.js::call", "pkg/lib.js::real")}

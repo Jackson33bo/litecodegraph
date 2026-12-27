@@ -2,13 +2,9 @@
 """
 litecodegraph — Local SQLite code-graph indexer and query tool for AI agents.
 
-Usage:
-  python -m codegraph index <project_dir> [--db <path>] [--force] [--json]
-  python -m codegraph callers <symbol> [--db <path>] [--json]
-  python -m codegraph blast <target> [--hops N] [--db <path>] [--json]
-  python -m codegraph search <query> [--db <path>] [--json]
-  python -m codegraph show <symbol> [--db <path>] [--json]
-  python -m codegraph stats [--db <path>] [--json]
+For the command-line interface, run `codegraph --help` or
+`python -m litecodegraph --help`. Use `codegraph <command> --help` for
+options and see the CLI reference in README.md for examples.
 """
 from __future__ import annotations
 
@@ -18,6 +14,7 @@ import os
 import json
 import math
 import sqlite3
+import stat
 import hashlib
 import time
 import re
@@ -205,6 +202,15 @@ CREATE TABLE IF NOT EXISTS unresolved_edges (
     kind       TEXT NOT NULL,
     reason     TEXT NOT NULL,
     owner_file TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+    -- Candidate provenance for stored-edge promotion: 1 only
+    -- when raw_target is a concrete candidate symbol ID the
+    -- resolver/demotion emitted as such (see
+    -- _split_candidate), never for a raw spelling that merely
+    -- looks like a symbol ID (external import paths, type-only
+    -- or unknown-receiver spellings).  Rows predating this
+    -- column default to 0 and are never promoted; dependency
+    -- invalidation re-resolves their owners instead.
+    promotable INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (from_id, raw_target, kind, reason, owner_file)
 );
 CREATE INDEX IF NOT EXISTS idx_edges_to   ON edges(to_id);
@@ -236,6 +242,24 @@ CREATE TABLE IF NOT EXISTS meta (
 # cannot be reconstructed from an old DB — only reindexing can.
 ID_VERSION = "4"
 
+# Resolver/extraction semantics version, persisted as
+# meta.resolver_version.  Bump this whenever a change to
+# extraction or resolution could make stored edges, unresolved
+# rows, or dependency tokens stale in ways per-file invalidation
+# cannot see (a new edge kind the old resolver never emitted, a
+# changed candidate policy, new dependency discovery).  A
+# populated DB whose marker is missing or different is
+# force-reindexed once on the next index/watch run, through the
+# same atomic rebuild path as an ID-version mismatch, and the
+# new marker is persisted with that rebuild — so the rebuild
+# happens exactly once, not on every run.  This is separate
+# from ID_VERSION: semantics can change without the ID scheme
+# changing (e.g. literal relative require() edges, #41, landed
+# after ID_VERSION reached "4", so pre-#41 DBs would never have
+# gained those edges incrementally).  1 = first persisted marker;
+# every DB built before it exists is treated as older.
+RESOLVER_VERSION = "2"
+
 # Synthetic module-level node per file.  `@` cannot appear in an
 # identifier in any supported language, so file::@module can
 # never collide with a real declaration (file::file could).
@@ -247,7 +271,36 @@ MODULE_SENTINEL = "@module"
 # JSON {"raw": spelling-or-candidate, "reason": ...} and the
 # validate-then-split step at insert turns it into an
 # unresolved_edges row.  Placeholders are never stored in edges.
+# "promotable": true is candidate provenance: the emitter asserts
+# raw is a concrete candidate symbol ID (not a spelling), so a
+# missing_module/missing_symbol row may later promote when that
+# exact symbol appears.  Without it a row never promotes, even
+# when its raw spelling coincides with an existing symbol ID
+# (e.g. a Go external import path "utils.go" beside a local
+# utils.go::Compute) — spelling coincidence is not evidence.
 UNRESOLVED_PREFIX = "__unresolved__::"
+
+# Reasons eligible for promotion, given candidate provenance.
+# external / ambiguous_symbol / unknown_receiver /
+# incomplete_index rows never promote: the resolver already
+# decided the target is outside the project, not unique, not
+# established, or not decidable from the available config.
+_PROMOTABLE_REASONS = ("missing_module", "missing_symbol")
+_CANDIDATE_EXTENSIONS = (".py", ".js", ".ts", ".tsx", ".go", ".rs")
+
+
+def _is_candidate_id(raw: str) -> bool:
+    """True when raw has concrete symbol-ID shape file::Qualified.
+
+    Shape alone is not provenance (an external import path can
+    have this shape); it is only a necessary condition checked
+    alongside the promotable flag, so a flagged spelling such as
+    a bare name can never promote either.
+    """
+    file, sep, qualified = raw.partition("::")
+    return bool(sep and qualified
+                and file.endswith(_CANDIDATE_EXTENSIONS)
+                and not raw.startswith(UNRESOLVED_PREFIX))
 
 # unresolved_edges.reason taxonomy (stable, machine-readable):
 #   external          target is known to be outside the project
@@ -291,21 +344,52 @@ def _merge_scoped_bound(outer: set, inner: set,
     outer |= inner - declared
 
 
-def _unresolved_target(raw: str, reason: str) -> str:
+def _unresolved_target(raw: str, reason: str,
+                       promotable: bool = False) -> str:
+    spec = {"raw": raw, "reason": reason}
+    # Only an eligible reason with candidate-ID shape can carry
+    # provenance; flagging anything else is a no-op here and in
+    # _promotable_flag, so no emitter can widen promotion.
+    if promotable and reason in _PROMOTABLE_REASONS and \
+            _is_candidate_id(raw):
+        spec["promotable"] = True
     return UNRESOLVED_PREFIX + json.dumps(
-        {"raw": raw, "reason": reason}, separators=(",", ":"))
+        spec, separators=(",", ":"))
 
 
 def _parse_unresolved_target(to_id: str) -> Optional[tuple]:
+    """(raw, reason, promotable) or None for a concrete ID."""
     if not to_id.startswith(UNRESOLVED_PREFIX):
         return None
     try:
         spec = json.loads(to_id[len(UNRESOLVED_PREFIX):])
     except ValueError:
-        return (to_id, "missing_symbol")
+        return (to_id, "missing_symbol", False)
     if isinstance(spec, dict) and isinstance(spec.get("raw"), str):
-        return (spec["raw"], str(spec.get("reason") or "missing_symbol"))
-    return (to_id, "missing_symbol")
+        return (spec["raw"],
+                str(spec.get("reason") or "missing_symbol"),
+                spec.get("promotable") is True)
+    return (to_id, "missing_symbol", False)
+
+
+def _promotable_flag(raw: str, reason: str,
+                     candidate_provenance: bool) -> int:
+    """Stored promotable value: provenance + eligible reason
+    + candidate-ID shape, all three required."""
+    return int(bool(candidate_provenance)
+               and reason in _PROMOTABLE_REASONS
+               and _is_candidate_id(raw))
+
+
+def _merge_unresolved(rows: dict, row: tuple) -> None:
+    """Insert an unresolved row keyed by its primary key,
+    merging promotable by OR: if any provenance for the same
+    stored row is a concrete candidate, that reference is
+    legitimately promotable."""
+    key = row[:5]
+    existing = rows.get(key)
+    if existing is None or (row[5] and not existing[5]):
+        rows[key] = row
 
 
 def _classify_missing(raw_target: str, files_set: set) -> str:
@@ -338,19 +422,30 @@ def _split_candidate(frm: str, to: str, kind: str, owner: str,
     """Validate one candidate reference.
 
     Returns ("edge", (from, to, kind, owner)) when both endpoints
-    exist, else ("unresolved", (from, raw, kind, reason, owner)).
+    exist, else ("unresolved",
+    (from, raw, kind, reason, owner, promotable)).
     This is the single gate every stored edge passes through.
+
+    A concrete candidate ID whose endpoint is missing carries
+    candidate provenance by construction (the extractor/resolver
+    emitted that exact ID, or it is a demoted stored edge), so
+    its missing_module/missing_symbol row is promotable.  A
+    placeholder row is promotable only when its emitter flagged
+    candidate provenance; a raw spelling is not.
     """
     parsed = _parse_unresolved_target(to)
     if parsed is not None:
-        raw, reason = parsed
-        return ("unresolved", (frm, raw, kind, reason, owner))
+        raw, reason, promotable = parsed
+        return ("unresolved",
+                (frm, raw, kind, reason, owner,
+                 _promotable_flag(raw, reason, promotable)))
     if frm in symbols_set and to in symbols_set:
         return ("edge", (frm, to, kind, owner))
     missing = to if frm in symbols_set else frm
+    reason = _classify_missing(missing, files_set)
     return ("unresolved",
-            (frm, to, kind, _classify_missing(missing, files_set),
-             owner))
+            (frm, to, kind, reason, owner,
+             _promotable_flag(to, reason, True)))
 
 
 def _codegraph_dir() -> str:
@@ -444,8 +539,9 @@ def _migrate_legacy_schema(conn: sqlite3.Connection, tables: set) -> None:
         "edges", ["from_id", "to_id", "kind"]) if r[0] and r[1] and r[2]]
     old_unresolved = [r for r in rows(
         "unresolved_edges",
-        ["from_id", "raw_target", "kind", "reason", "owner_file"])
-        if all(r)]
+        ["from_id", "raw_target", "kind", "reason", "owner_file",
+         "promotable"])
+        if all(r[:5])]
 
     files = {r[0]: r for r in file_rows}
     # Preserve symbols whose file row is missing (crafted/partial
@@ -473,10 +569,12 @@ def _migrate_legacy_schema(conn: sqlite3.Connection, tables: set) -> None:
 
     new_edges: dict = {}
     new_unresolved: dict = {}
-    for frm, raw, kind, reason, owner in old_unresolved:
+    for frm, raw, kind, reason, owner, promotable in old_unresolved:
         if owner in files_set:
-            row = (remap(frm), remap(raw), kind, reason, owner)
-            new_unresolved[row] = row
+            raw = remap(raw)
+            _merge_unresolved(new_unresolved, (
+                remap(frm), raw, kind, reason, owner,
+                _promotable_flag(raw, reason, bool(promotable))))
     dropped = 0
     for frm, to, kind in edge_rows:
         frm, to = remap(frm), remap(to)
@@ -486,7 +584,10 @@ def _migrate_legacy_schema(conn: sqlite3.Connection, tables: set) -> None:
             continue
         outcome, row = _split_candidate(
             frm, to, kind, owner, symbols_set, files_set)
-        (new_edges if outcome == "edge" else new_unresolved)[row] = row
+        if outcome == "edge":
+            new_edges[row] = row
+        else:
+            _merge_unresolved(new_unresolved, row)
 
     conn.execute("PRAGMA foreign_keys = OFF")
     try:
@@ -515,6 +616,7 @@ CREATE TABLE unresolved_edges_new (
     kind TEXT NOT NULL, reason TEXT NOT NULL,
     owner_file TEXT NOT NULL REFERENCES files_new(path)
         ON DELETE CASCADE,
+    promotable INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (from_id, raw_target, kind, reason, owner_file));
 """).split(";"):
             if _ddl.strip():
@@ -526,7 +628,7 @@ CREATE TABLE unresolved_edges_new (
         conn.executemany("INSERT INTO edges_new VALUES (?,?,?,?)",
                          sorted(new_edges.values()))
         conn.executemany(
-            "INSERT INTO unresolved_edges_new VALUES (?,?,?,?,?)",
+            "INSERT INTO unresolved_edges_new VALUES (?,?,?,?,?,?)",
             sorted(new_unresolved.values()))
         for table in ("edges", "unresolved_edges", "symbols", "files"):
             if table in tables:
@@ -585,6 +687,17 @@ def connect(db_path: str) -> sqlite3.Connection:
                 not _is_current_schema(conn, tables):
             _migrate_legacy_schema(conn, tables)
         conn.executescript(SCHEMA)
+        # A current-schema DB predating candidate provenance has
+        # no promotable column (CREATE TABLE IF NOT EXISTS does
+        # not add one); existing rows default to 0, never
+        # promoted, until their owners are re-resolved.
+        unresolved_cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(unresolved_edges)")}
+        if unresolved_cols and "promotable" not in unresolved_cols:
+            conn.execute(
+                "ALTER TABLE unresolved_edges ADD COLUMN "
+                "promotable INTEGER NOT NULL DEFAULT 0")
+            conn.commit()
         conn.execute("PRAGMA foreign_keys = ON")
     except BaseException:
         conn.close()
@@ -2591,6 +2704,7 @@ JS_EXTENSIONS = (".js", ".ts", ".tsx")
 # The export resolver can follow this marker through export * without
 # treating it as a dotted member name or changing ES import resolution.
 _JS_REQUIRE_OVERRIDE = "\x00require-override"
+_JS_REQUIRE_DIRECT = "\x00require-direct"
 
 
 def _js_specifier_base(import_src: str,
@@ -3436,6 +3550,9 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                     and not member):
                 return _unresolved_target(raw, "unknown_receiver")
             spec["require"] = True
+            if (mixed_module or unsafe_require_files.intersection(
+                    _js_candidate_files(base, explicit))):
+                spec["commonjs_unsafe"] = True
         return "__js_import__::" + json.dumps(spec, separators=(",", ":"))
 
     def resolve_bare(callee: str, container: tuple = ()) -> Optional[str]:
@@ -3451,7 +3568,9 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             return import_candidate(callee, base, explicit, original,
                                     raw=callee)
         if callee in require_names and callee in namespace_imports:
-            return _unresolved_target(callee, "missing_symbol")
+            base, explicit = namespace_imports[callee]
+            return import_candidate(callee, base, explicit,
+                                    _JS_REQUIRE_DIRECT, raw=callee)
         if callee in type_only_names:
             # Type-space binding only: no value to call.
             return _unresolved_target(callee, "missing_symbol")
@@ -3771,6 +3890,10 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
     # result can be reassigned. Only register stable module-scope bindings.
     require_decls: dict[int, set] = {}
     require_names: set[str] = set()
+    unsafe_require_files: set[str] = set()
+    mixed_module = any(stmt.type in ("import_statement", "export_statement",
+                                    "import_alias")
+                       for stmt in tree.root_node.named_children)
     bindings = []
     for stmt in tree.root_node.named_children:
         alias = stmt.child_by_field_name("declaration") or stmt
@@ -3812,6 +3935,82 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
                         namespace_imports[name] = (base, explicit)
                     else:
                         imported_names[name] = (base, export, explicit)
+
+    # CommonJS returns mutable objects, unlike ES namespaces. If a
+    # caller writes to or lets a namespace escape, the exported property
+    # may no longer be the original one, also for other require bindings
+    # of the same file. Mark the affected candidates without changing ES
+    # import resolution.
+    if bindings:
+        namespaces = {}
+        all_require_files: set[str] = set()
+        for decl, name, specifier, export in bindings:
+            if not specifier.startswith(("./", "../")):
+                continue
+            spec = _js_specifier_base(specifier, rel_path)
+            if spec is not None:
+                candidates = set(_js_candidate_files(*spec))
+                all_require_files.update(candidates)
+                if export is None:
+                    namespaces.setdefault(name, set()).update(candidates)
+
+        def as_callee(node: Any, parent: Any) -> bool:
+            if parent is None:
+                return False
+            field = ("function" if parent.type == "call_expression"
+                     else "constructor" if parent.type == "new_expression"
+                     else None)
+            child = parent.child_by_field_name(field) if field else None
+            return child is not None and child.id == node.id
+
+        todo = [tree.root_node]
+        while todo:
+            node = todo.pop()
+            todo.extend(node.named_children)
+            if _js_excludes_commonjs(node):
+                unsafe_require_files.update(all_require_files)
+            if node.type not in ("identifier", "shorthand_property_identifier",
+                                 "shorthand_property_identifier_pattern"):
+                continue
+            name = node_text(src, node)
+            if "\\" in name or name == "eval":
+                unsafe_require_files.update(all_require_files)
+            parent = node.parent
+            if name in namespaces:
+                if (parent is not None and parent.id in require_decls
+                        and name in require_decls[parent.id]
+                        and parent.child_by_field_name("name") == node):
+                    continue
+                if as_callee(node, parent):
+                    continue
+                if (parent is not None and parent.type == "member_expression"
+                        and parent.child_by_field_name("object") == node
+                        and as_callee(parent, parent.parent)):
+                    continue
+                unsafe_require_files.update(namespaces[name])
+            if name != "require":
+                continue
+            if not as_callee(node, parent) or parent.type != "call_expression":
+                unsafe_require_files.update(all_require_files)
+                continue
+            args = parent.child_by_field_name("arguments")
+            args = ([n for n in args.named_children if n.type != "comment"]
+                    if args is not None else [])
+            if (len(args) != 1 or args[0].type != "string"
+                    or any(n.type != "string_fragment" for n in args[0].named_children)):
+                unsafe_require_files.update(all_require_files)
+                continue
+            specifier = node_text(src, args[0])[1:-1]
+            if not specifier.startswith(("./", "../")):
+                continue
+            owner = parent.parent
+            if owner is not None and owner.type == "member_expression":
+                owner = owner.parent
+            if owner is not None and owner.id in require_decls:
+                continue
+            spec = _js_specifier_base(specifier, rel_path)
+            if spec is not None:
+                unsafe_require_files.update(_js_candidate_files(*spec))
 
     def _prop_name(node: Any) -> Optional[str]:
         prop = node.child_by_field_name("property") \
@@ -5713,6 +5912,19 @@ def extract_js_ts(code: str, rel_path: str, lang: str) -> tuple[list[Symbol], li
             if callee_id:
                 caller_id = f"{rel_path}::{enclosing}" if enclosing else f"{rel_path}::{MODULE_SENTINEL}"
                 edges.append((caller_id, callee_id, "calls"))
+        elif node.type == "new_expression":
+            ctor = node.child_by_field_name("constructor")
+            if ctor is not None and ctor.type == "identifier":
+                name = node_text(src, ctor)
+                if (name in require_names and name in namespace_imports
+                        and name not in local_bound
+                        and not in_tdz(name, node.start_byte)):
+                    base, explicit = namespace_imports[name]
+                    target = import_candidate(
+                        name, base, explicit, _JS_REQUIRE_DIRECT,
+                        required="construct", raw=f"new {name}")
+                    caller = enclosing or MODULE_SENTINEL
+                    edges.append((f"{rel_path}::{caller}", target, "calls"))
         # Block-scoped declarations (let/const/class/function in
         # a block, switch body, for head, or catch parameter)
         # shadow outer evidence inside the scope and restore it
@@ -8609,10 +8821,13 @@ def resolve_reexport_edges(symbols_set: set, edges: list,
             # The import is the final module binding but its
             # target is missing: unresolved, never an edge to
             # the shadowed local definition.
+            # new_target is the concrete candidate the re-export
+            # table denotes: candidate provenance.
             edges[i] = (frm, _unresolved_target(
                 new_target,
                 _classify_missing(new_target,
-                                  files_set or set())),
+                                  files_set or set()),
+                promotable=True),
                 kind) + tuple(edge[3:])
     return redirected
 
@@ -9192,6 +9407,7 @@ def resolve_go_edges(edges: list, symbols_set: set,
                 continue
             candidates = sibling_candidates(
                 caller_file, spec.get("package"), qualified)
+            candidate_raw = False
             if spec.get("shadowed"):
                 # A local binding shadows the sibling
                 # declaration: recorded, never an edge to it.
@@ -9228,6 +9444,7 @@ def resolve_go_edges(edges: list, symbols_set: set,
                         # the method appears.
                         raw = (f"{type_candidates[0].partition('::')[0]}"
                                f"::{qualified}")
+                        candidate_raw = True
                 if fallback == "drop":
                     continue
                 if fallback not in ("missing_symbol",
@@ -9235,7 +9452,8 @@ def resolve_go_edges(edges: list, symbols_set: set,
                                     "unknown_receiver"):
                     fallback = "missing_symbol"
                 kept.append((frm, _unresolved_target(
-                    raw, fallback), kind) + rest)
+                    raw, fallback,
+                    promotable=candidate_raw), kind) + rest)
             continue
         if kind != "calls" or \
                 not to.startswith("__go_import__::") or \
@@ -9480,7 +9698,8 @@ def resolve_rust_edges(edges: list, symbols_set: set,
                 raw_to = trait_candidates[0] if trait_candidates else to
                 kept.append((raw_from, _unresolved_target(
                     raw_to,
-                    _classify_missing(raw_from, files_set)),
+                    _classify_missing(raw_from, files_set),
+                    promotable=True),
                     kind) + rest)
                 continue
             frm = chosen_from
@@ -9503,9 +9722,12 @@ def resolve_rust_edges(edges: list, symbols_set: set,
                 # No candidate exists (external crate/macro or
                 # missing module/symbol): unresolved, not stored
                 # as a phantom edge and not silently dropped.
+                # candidates[0] is a concrete candidate ID from
+                # the prioritised candidate list: provenance.
                 kept.append((frm, _unresolved_target(
                     candidates[0],
-                    _classify_missing(candidates[0], files_set)),
+                    _classify_missing(candidates[0], files_set),
+                    promotable=True),
                     kind) + rest)
             continue
         if caller_file.endswith(".rs") and (
@@ -9514,16 +9736,210 @@ def resolve_rust_edges(edges: list, symbols_set: set,
             dropped += 1
             missing = to if frm in symbols_set else frm
             kept.append((frm, _unresolved_target(
-                to, _classify_missing(missing, files_set)),
+                to, _classify_missing(missing, files_set),
+                promotable=True),
                 kind) + rest)
             continue
         kept.append((frm, to, kind) + rest)
     return kept, dropped
 
+
+def _js_excludes_commonjs(node: Any) -> bool:
+    if node.type == "with_statement":
+        return True
+    if node.type == "meta_property":
+        return node.children[0].type == "import"
+    if node.type != "await_expression" and not (
+            node.type == "for_in_statement" and any(c.type == "await" for c in node.children)):
+        return False
+    # Top-level await implies ESM; await inside an async function does not.
+    while node.parent is not None:
+        node = node.parent
+        if node.type in ("function_declaration", "function_expression", "arrow_function",
+                         "generator_function_declaration", "generator_function", "method_definition"):
+            return False
+    return True
+
+
+def _js_commonjs_exports(src: bytes, root: Any,
+                         rel_path: str) -> Optional[dict]:
+    """Require-only exports from literal, module-scope assignments.
+
+    None means no recognized CommonJS assignment; an empty table means
+    assignments were seen but their effects cannot safely be determined.
+    """
+    def identifier(node: Any, text: str) -> bool:
+        return (node is not None and node.type == "identifier"
+                and node_text(src, node) == text)
+
+    def property_of(node: Any) -> tuple:
+        if node is None or node.type != "member_expression":
+            return None, None
+        prop = node.child_by_field_name("property")
+        if prop is None or prop.type != "property_identifier":
+            return None, None
+        return node.child_by_field_name("object"), node_text(src, prop)
+
+    writes = []
+    receivers = set()
+    for stmt in root.named_children:
+        if stmt.type != "expression_statement":
+            continue
+        expr = next((c for c in stmt.named_children
+                     if c.type == "assignment_expression"), None)
+        if expr is None:
+            continue
+        obj, prop = property_of(expr.child_by_field_name("left"))
+        if identifier(obj, "exports"):
+            key, receiver, alias = prop, obj, True
+        elif prop == "exports" and identifier(obj, "module"):
+            key, receiver, alias = _JS_REQUIRE_DIRECT, obj, False
+        else:
+            base, inner = property_of(obj)
+            if inner != "exports" or not identifier(base, "module"):
+                continue
+            key, receiver, alias = prop, base, False
+        receivers.add(receiver.id)
+        writes.append((key, expr.child_by_field_name("right"),
+                       expr.start_byte, alias))
+    # ES syntax selects the existing namespace, even if a local object
+    # called "module" also has an exports property.
+    if not writes or any(stmt.type in ("import_statement", "export_statement", "import_alias")
+                         for stmt in root.named_children):
+        return None
+    if root.has_error:
+        return {}
+
+    # Only addressable local function/class declarations and initialized
+    # callable variables. Functions declared with a name are hoisted.
+    declarations = {}
+    callable_types = ("function_declaration", "generator_function_declaration",
+                      "function_expression", "generator_function",
+                      "arrow_function", "class_declaration", "class")
+    for stmt in root.named_children:
+        for decl in (stmt.named_children if stmt.type in
+                     ("lexical_declaration", "variable_declaration") else (stmt,)):
+            value = (decl.child_by_field_name("value")
+                     if decl.type == "variable_declarator" else decl)
+            name = decl.child_by_field_name("name")
+            if (value is None or value.type not in callable_types
+                    or name is None
+                    or name.type not in ("identifier", "type_identifier")):
+                continue
+            kind = ("class" if value.type in ("class", "class_declaration")
+                    else "function")
+            ready = (0 if decl.type in ("function_declaration",
+                                        "generator_function_declaration")
+                     else decl.end_byte)
+            declarations[node_text(src, name)] = name.id, kind, ready
+
+    exports = {}
+    bindings = set()
+    direct = None
+    for key, rhs, pos, alias in writes:
+        if (key in exports or "\\" in key or key == "__proto__"
+                or key == _JS_REQUIRE_DIRECT and exports
+                or alias and direct is not None
+                or rhs is None or rhs.type != "identifier"):
+            return {}
+        name = node_text(src, rhs)
+        binding = declarations.get(name)
+        if binding is None or binding[2] > pos:
+            return {}
+        bindings.add(rhs.id)
+        if key == _JS_REQUIRE_DIRECT:
+            direct = name
+        elif direct is not None and (key in ("name", "length", "prototype",
+                                            "caller", "arguments")
+                                     or declarations[direct][1] == "class"):
+            return {}
+        exports[key] = (name, binding[1])
+
+    exported_names = {name for name, _ in exports.values()}
+    bound_ids = {declarations[name][0] for name in exported_names}
+    id_types = ("identifier", "type_identifier",
+                "shorthand_property_identifier",
+                "shorthand_property_identifier_pattern")
+
+    def touches_binding(node: Any) -> bool:
+        if node is None:
+            return False
+        todo = [node]
+        while todo:
+            item = todo.pop()
+            if (item.type in id_types and item.id not in bound_ids
+                    and node_text(src, item) in exported_names):
+                return True
+            todo.extend(item.named_children)
+        return False
+
+    # A reference to the wrapper bindings outside the assignments above
+    # could shadow, rebind, escape or mutate the exports. Do not guess its
+    # effect; the same applies to rebindings of the exported local values.
+    todo = [root]
+    while todo:
+        node = todo.pop()
+        if node.type in id_types:
+            name = node_text(src, node)
+            if ("\\" in name or name == "eval"
+                    or name in ("module", "exports")
+                    and node.id not in receivers):
+                return {}
+            if name == "require":
+                call = node.parent
+                if (call is None or call.type != "call_expression"
+                        or call.child_by_field_name("function") != node):
+                    return {}
+                args = call.child_by_field_name("arguments")
+                args = ([n for n in args.named_children if n.type != "comment"]
+                        if args is not None else [])
+                if (len(args) != 1 or args[0].type != "string"
+                        or any(n.type != "string_fragment" for n in args[0].named_children)):
+                    return {}
+                specifier = node_text(src, args[0])[1:-1]
+                if not specifier.startswith(("./", "../")):
+                    return {}
+                spec = _js_specifier_base(specifier, rel_path)
+                if spec is None or rel_path in _js_candidate_files(*spec):
+                    return {}
+            # Properties on a callable export may also be mutated through
+            # its original binding or an alias.
+            if (direct is not None and len(exports) > 1 and name == direct
+                    and node.id not in bound_ids and node.id not in bindings):
+                return {}
+        # Access to shared prototypes can change which value a property
+        # assignment exposes (for example an inherited, non-writable key).
+        if node.type in ("member_expression", "subscript_expression"):
+            prop = node.child_by_field_name("property") or node.child_by_field_name("index")
+            if prop is not None and node_text(src, prop).strip("'\"") in (
+                    "prototype", "__proto__", "getPrototypeOf", "setPrototypeOf"):
+                return {}
+        if _js_excludes_commonjs(node):
+            return {}
+        fields = ()
+        if node.type in ("variable_declarator", "function_declaration",
+                         "generator_function_declaration", "class_declaration",
+                         "class", "function_expression", "generator_function",
+                         "arrow_function", "method_definition"):
+            fields = ("name", "parameter", "parameters")
+        elif node.type in ("assignment_expression",
+                           "augmented_assignment_expression", "for_in_statement"):
+            fields = ("left",)
+        elif node.type == "update_expression":
+            fields = ("argument",)
+        elif node.type == "catch_clause":
+            fields = ("parameter",)
+        if any(touches_binding(node.child_by_field_name(field)) for field in fields):
+            return {}
+        todo.extend(node.named_children)
+    return exports
+
+
 def _js_exports(code: str, rel_path: str) -> tuple:
     """Export table of one JS/TS file.
 
-    Returns (exports, star_sources, type_star_sources).
+    Returns (exports, star_sources, type_star_sources, commonjs_exports).
+    The last table is used only for require, not for ES imports or re-exports.
     exports maps an exported name to one of:
       ("local", qualified)      defined in this file
       ("reexport", base, explicit, original)
@@ -9569,7 +9985,7 @@ def _js_exports(code: str, rel_path: str) -> tuple:
     src = code.encode("utf-8")
     tree = _parse_js_ts(src, ext)
     if tree is None:
-        return exports, stars, type_stars
+        return exports, stars, type_stars, None
 
     def decl_names(node: Any) -> list:
         names = []
@@ -9893,12 +10309,43 @@ def _js_exports(code: str, rel_path: str) -> tuple:
             for name in decl_names(decl):
                 set_export(name, ("type_only",) if type_decl
                            else ("local", name))
-    return exports, stars, type_stars
+    return exports, stars, type_stars, _js_commonjs_exports(
+        src, tree.root_node, rel_path)
+
+
+def _js_package_type(manifest: Path) -> str:
+    """Classify a package boundary without following manifest links."""
+    try:
+        st = manifest.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return "opaque"
+
+        def open_regular(path, flags):
+            return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0)
+                           | getattr(os, "O_NONBLOCK", 0))
+
+        def invalid_constant(token):
+            raise ValueError(token)  # NaN and Infinity are not JSON numbers.
+
+        with open(manifest, encoding="utf-8", opener=open_regular) as fh:
+            if not os.path.samestat(st, os.fstat(fh.fileno())):
+                return "unreadable"
+
+            package = json.load(fh, parse_constant=invalid_constant)
+    except OSError:
+        return "unreadable"
+    except (ValueError, RecursionError):
+        return "unknown"
+    if not isinstance(package, dict):
+        return "unknown"
+    mode = package.get("type", "commonjs")
+    return mode if mode in ("commonjs", "module") else "unknown"
 
 
 def resolve_js_import_edges(edges: list, symbols_set: set,
-                            files_set: set,
-                            project_dir: str) -> tuple:
+                            files_set: set, project_dir: str,
+                            package_types: Optional[dict] = None,
+                            source_links: Optional[set] = None) -> tuple:
     """Resolve `__js_import__::` placeholders against the project.
 
     Extraction cannot know which file an extensionless
@@ -9961,6 +10408,19 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
                 result = None
         cache[target_file] = result
         return result
+
+    def commonjs_allowed(target_file: str) -> bool:
+        # The nearest package.json in the indexed project controls the
+        # module format. An explicitly ES module or unreadable manifest
+        # cannot establish a CommonJS wrapper.
+        if source_links and Path(target_file).as_posix() in source_links:
+            return False
+        directory = Path(target_file).parent
+        for parent in (directory, *directory.parents):
+            key = parent.as_posix()
+            if key in (package_types or {}):
+                return package_types[key] == "commonjs"
+        return True
 
     def pick_file(base: str, explicit: bool) -> tuple:
         """(file or None, reason or None) for a specifier."""
@@ -10094,7 +10554,7 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
             # star file's by-name fallback.
             return (None, "ambiguous_symbol", True, False,
                     False, False)
-        exports, stars, type_stars = table
+        exports, stars, type_stars, _commonjs = table
         entry = exports.get(name)
         if entry is not None:
             if entry[0] == "local":
@@ -10259,14 +10719,29 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
         no_promote = False
         if target_file is not None:
             try:
-                target, reason, _proven, kind_applies, _t, \
-                    no_promote = resolve_name(
-                        target_file, name, member)
-                if spec.get("require") and target is not None:
-                    if not _proven:
-                        target, reason = None, "missing_symbol"
-                    elif resolve_name(target_file, _JS_REQUIRE_OVERRIDE, None)[2]:
-                        target, reason = None, "unknown_receiver"
+                table = exports_of(target_file) if spec.get("require") else None
+                cjs = table[3] if table is not None else None
+                if cjs is not None:
+                    entry = cjs.get(name)
+                    if (entry is not None and not member
+                            and not spec.get("commonjs_unsafe")
+                            and commonjs_allowed(target_file)
+                            and commonjs_allowed(rest[0] if rest else frm.rpartition("::")[0])
+                            and (entry[1] == "class") == (required == "construct")):
+                        target, reason = f"{target_file}::{entry[0]}", None
+                    else:
+                        reason = "missing_symbol"
+                elif name == _JS_REQUIRE_DIRECT or required == "construct":
+                    reason = "missing_symbol"
+                else:
+                    target, reason, _proven, kind_applies, _t, \
+                        no_promote = resolve_name(
+                            target_file, name, member)
+                    if spec.get("require") and target is not None:
+                        if not _proven:
+                            target, reason = None, "missing_symbol"
+                        elif resolve_name(target_file, _JS_REQUIRE_OVERRIDE, None)[2]:
+                            target, reason = None, "unknown_receiver"
             except RecursionError:
                 # Backstop only (the depth cap should fire
                 # first): a chain deeper than the interpreter
@@ -10300,8 +10775,16 @@ def resolve_js_import_edges(edges: list, symbols_set: set,
                 # — a concrete raw would promote straight
                 # back into the fabricated edge.
                 raw_target = raw or qualified_guess
+            # Candidate provenance only when the raw kept the
+            # concrete explicit-specifier candidate form (not
+            # munged back to the call-site spelling above, and
+            # not an extensionless base that could coincide
+            # with a symbol ID by spelling).
             out.append((frm, _unresolved_target(
-                raw_target, reason or "missing_symbol"),
+                raw_target, reason or "missing_symbol",
+                promotable=(
+                    raw_target == f"{base}::{qualified_guess}"
+                    and base.endswith(JS_EXTENSIONS))),
                 kind) + rest)
             continue
         resolved += 1
@@ -10426,6 +10909,68 @@ def resolve_js_member_edges(edges: list, symbols_set: set,
                     continue
         out.append((frm, target, kind) + tuple(edge[3:]))
     return out, demoted
+
+
+def _js_syntax_specifiers(code: str, rel_path: str) -> list:
+    """Module specifiers in JS/TS source, from the syntax tree.
+
+    Import statements (including side-effect and type-only),
+    export-from re-exports (named, star, namespace, type-only),
+    `import x = require(...)`, literal `require(...)` calls, and
+    literal dynamic `import(...)` calls.  Reading the tree —
+    never a regex over the text — means a comment between
+    `from` and the specifier (`export {calc} from /*c*/
+    "./core.js"`), or any other legal trivia, cannot hide a
+    dependency, and a specifier-shaped string or comment cannot
+    invent one.  Specifiers are returned raw (quotes stripped,
+    matching how the resolver reads them); mapping them to
+    candidate files is _js_specifier_base/_js_candidate_files,
+    shared with resolution.
+    """
+    ext = Path(rel_path).suffix.lower()
+    if ext not in JS_EXTENSIONS:
+        ext = ".js"
+    src = code.encode("utf-8")
+    tree = _parse_js_ts(src, ext)
+    if tree is None:
+        return []
+    specifiers: list = []
+
+    def literal(node: Any) -> Optional[str]:
+        if node is None or node.type != "string":
+            return None
+        text = node_text(src, node)
+        if len(text) >= 2 and text[0] in ('"', "'") and \
+                text[-1] == text[0]:
+            return text[1:-1]
+        return None
+
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.type in ("import_statement", "export_statement",
+                         "import_require_clause"):
+            spec = literal(node.child_by_field_name("source"))
+            if spec is not None:
+                specifiers.append(spec)
+        elif node.type == "call_expression":
+            fn = node.child_by_field_name("function")
+            is_require = fn is not None and \
+                fn.type == "identifier" and \
+                node_text(src, fn) == "require"
+            is_dynamic_import = fn is not None and \
+                fn.type == "import"
+            if is_require or is_dynamic_import:
+                args = node.child_by_field_name("arguments")
+                if args is not None:
+                    named = [c for c in args.named_children
+                             if c.type != "comment"]
+                    if named:
+                        spec = literal(named[0])
+                        if spec is not None:
+                            specifiers.append(spec)
+        stack.extend(node.children)
+    return specifiers
 
 
 def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
@@ -10623,21 +11168,23 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
             if target_file != rel_posix:
                 deps.add(target_file)
         # Import/re-export specifiers with no call edge still make
-        # this file's resolution depend on the target file.
-        file_dir = posixpath.dirname(rel_posix)
-        for m in re.finditer(
-                r"""(?:from\s+|import\s*\(?\s*|require\s*\(\s*)"""
-                r"""['"](\.[^'"]+)['"]""", code):
-            spec = m.group(1)
-            joined = posixpath.normpath(
-                posixpath.join(file_dir, spec)) if file_dir else \
-                posixpath.normpath(spec)
-            if joined.startswith("../"):
-                continue
-            deps.add(joined)
-            for ext in (".js", ".ts", ".tsx"):
-                deps.add(joined + ext)
-                deps.add(joined + "/index" + ext)
+        # this file's resolution depend on the target file (a
+        # re-export facade has no edge of its own, but its
+        # importers resolve through it).  Specifiers come from
+        # the syntax tree, so comment-separated forms
+        # (`export {calc} from /*c*/ "./core.js"`) are found
+        # exactly like plain ones, and candidate files use the
+        # same specifier model as resolution (explicit vs
+        # extensionless, import map included).
+        for specifier in _js_syntax_specifiers(code, rel_path):
+            resolved = _js_specifier_base(specifier, rel_path)
+            if resolved is None:
+                continue  # bare/external specifier: no local file
+            base, explicit = resolved
+            for cand in _js_candidate_files(base, explicit):
+                if cand != rel_posix and \
+                        not cand.startswith("../"):
+                    deps.add(cand)
         return deps
     return deps
 
@@ -10650,15 +11197,21 @@ def _revalidate_stored_edges(cur) -> tuple:
     backstop).  An edge whose endpoint was deleted/renamed in
     another file is demoted to unresolved_edges with its owner
     preserved — deleting/reindexing one file never silently
-    destroys another file's facts.  An unresolved row whose
-    concrete raw_target (and from_id) now exists is promoted
-    back to an edge, so a target appearing later resolves even
-    when dependency invalidation did not re-extract the owner.
-    unknown_receiver/ambiguous rows never promote: their raw
-    spelling is not a symbol ID and uniqueness is not evidence.
+    destroys another file's facts.  An unresolved row is promoted
+    back to an edge only when it is eligible on all three counts:
+    reason missing_module/missing_symbol, candidate provenance
+    (promotable=1: the raw_target was emitted as a concrete
+    candidate symbol ID, not a spelling), and that exact symbol
+    (in the file its ID names) plus from_id now exist — so a
+    target appearing later resolves even when dependency
+    invalidation did not re-extract the owner, while an
+    external/ambiguous/unknown_receiver/incomplete_index row
+    never promotes by raw-spelling coincidence with a symbol ID.
     Returns (demoted, promoted).
     """
-    symbols_set = {r[0] for r in cur.execute("SELECT id FROM symbols")}
+    symbol_files = {r[0]: r[1] for r in cur.execute(
+        "SELECT id, file FROM symbols")}
+    symbols_set = set(symbol_files)
     files_set = {r[0] for r in cur.execute("SELECT path FROM files")}
     demoted = 0
     for frm, to, kind, owner in cur.execute(
@@ -10669,22 +11222,30 @@ def _revalidate_stored_edges(cur) -> tuple:
         outcome, row = _split_candidate(
             frm, to, kind, owner, symbols_set, files_set)
         assert outcome == "unresolved"
+        # A demoted edge re-entering unresolved may meet an
+        # existing non-promotable row with the same key; the
+        # demotion is candidate provenance, so merge by OR
+        # instead of INSERT OR IGNORE keeping promotable=0.
         cur.execute(
-            "INSERT OR IGNORE INTO unresolved_edges "
-            "(from_id, raw_target, kind, reason, owner_file) "
-            "VALUES (?,?,?,?,?)", row)
+            "INSERT INTO unresolved_edges "
+            "(from_id, raw_target, kind, reason, owner_file, "
+            "promotable) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(from_id, raw_target, kind, reason, "
+            "owner_file) DO UPDATE SET promotable = "
+            "MAX(promotable, excluded.promotable)", row)
         cur.execute(
             "DELETE FROM edges WHERE from_id = ? AND to_id = ? "
             "AND kind = ? AND owner_file = ?", (frm, to, kind, owner))
         demoted += 1
     promoted = 0
-    for frm, raw, kind, reason, owner in cur.execute(
-            "SELECT from_id, raw_target, kind, reason, owner_file "
-            "FROM unresolved_edges").fetchall():
-        if reason not in ("missing_module", "missing_symbol",
-                          "external"):
+    for frm, raw, kind, reason, owner, promotable in cur.execute(
+            "SELECT from_id, raw_target, kind, reason, owner_file, "
+            "promotable FROM unresolved_edges").fetchall():
+        if reason not in _PROMOTABLE_REASONS or not promotable:
             continue
-        if frm in symbols_set and raw in symbols_set:
+        if frm in symbols_set and raw in symbols_set and \
+                symbol_files[raw] == raw.partition("::")[0] and \
+                raw.partition("::")[0] in files_set:
             cur.execute(
                 "INSERT OR IGNORE INTO edges "
                 "(from_id, to_id, kind, owner_file) VALUES (?,?,?,?)",
@@ -10699,8 +11260,9 @@ def _revalidate_stored_edges(cur) -> tuple:
 
 class _ForceRebuildNeeded(Exception):
     """Internal: an incremental run found the existing DB incompatible
-    (ID version, project root, or config fingerprint) and the rebuild
-    must go through the atomic temp-DB path in index_project()."""
+    (ID/resolver version, project root, or config fingerprint)
+    and the rebuild must go through the atomic temp-DB path in
+    index_project()."""
 
 
 def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, force: bool = False, import_map: Optional[dict] = None) -> dict[str, Any]:
@@ -10729,19 +11291,57 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     # project root (not cwd); pass {} to explicitly disable it.
     _IMPORT_MAP = load_import_map(None, project_dir) \
         if import_map is None else import_map
-    # Resolution also depends on go.mod (Go package mapping) and the
-    # import map; if either changes, stored edges may be stale in
-    # ways per-file invalidation cannot see, so force one reindex.
+    # Resolution also depends on go.mod (Go package mapping), the
+    # import map and package.json module types. Changes can stale
+    # stored edges invisibly to per-file invalidation.
     # An unreadable go.mod is not an absent go.mod: it gets its
     # own fingerprint (so a later readable go.mod forces a clean
     # re-resolve) and is reported in result["failed"] with
     # complete=False, with Go cross-package references unresolved rather
     # than suffix-guessed (see resolve_go_edges).
     _go_mod_text, _go_mod_failed = _read_go_mod(project_dir)
+    supported_exts = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
+    # Files that could not be read/stat'd this run.  Their previously
+    # indexed rows are preserved (never purged on a failed read) and
+    # they are surfaced in result["failed"] / result["complete"].
+    failed_reads: list[str] = ["go.mod"] if _go_mod_failed else []
+    walk_errors: list[str] = []
+    py_files: list[str] = []
+    package_types: dict[str, str] = {}
+    source_links: set[str] = set()
+    # Symlink policy (documented in docs/how-it-works.md):
+    # directory symlinks are never followed; a file symlink whose
+    # target resolves inside the project root is indexed under the
+    # link's path; a file symlink resolving outside the root is
+    # neither indexed nor read, and is reported in
+    # result["skipped_outside_root"] (not as a read failure — the
+    # graph is complete for the project as defined by its root).
+    skipped_outside_root: list[str] = []
+    root_resolved = Path(project_dir).resolve()
+    for root, dirs, files in os.walk(
+            project_dir,
+            onerror=lambda e: walk_errors.append(e.filename or str(e))):
+        if "package.json" in files or "package.json" in dirs:
+            package_types[Path(root).relative_to(root_resolved).as_posix()] = (
+                _js_package_type(Path(root) / "package.json"))
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv") and not os.path.islink(os.path.join(root, d))]
+        for f in files:
+            if Path(f).suffix.lower() in supported_exts:
+                full = os.path.join(root, f)
+                if not _within_root(root_resolved, Path(full)):
+                    skipped_outside_root.append(
+                        os.path.relpath(full, project_dir))
+                    continue
+                if Path(f).suffix.lower() in JS_EXTENSIONS and os.path.islink(full):
+                    source_links.add(Path(full).relative_to(root_resolved).as_posix())
+                py_files.append(full)
+
+    # Include the nearest-package map, so adding, editing or deleting
+    # a manifest can never leave previous CommonJS edges in the graph.
     config_fingerprint = hashlib.sha256(json.dumps(
         [_IMPORT_MAP,
          "\0go.mod-unreadable" if _go_mod_failed
-         else (_go_mod_text or "")],
+         else (_go_mod_text or ""), package_types, sorted(source_links)],
         sort_keys=True).encode()).hexdigest()
 
     if not force:
@@ -10758,14 +11358,19 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         #     Also covers an explicit --db reused for a new project.
         #   * Config fingerprint: go.mod / import-map changes can
         #     stale stored edges invisibly to per-file invalidation.
+        #   * Resolver version: extraction/resolution semantics
+        #     changed since this DB was built (or it predates the
+        #     marker), so stored edges/deps may be stale invisibly.
         meta = dict(cur.execute(
             "SELECT key, value FROM meta WHERE key IN "
-            "('id_version', 'project_root', 'config_fingerprint')"
+            "('id_version', 'resolver_version', 'project_root', "
+            "'config_fingerprint')"
         ).fetchall())
         has_symbols = cur.execute(
             "SELECT COUNT(*) FROM symbols").fetchone()[0] > 0
         if has_symbols and (
                 meta.get("id_version") != ID_VERSION
+                or meta.get("resolver_version") != RESOLVER_VERSION
                 or (meta.get("project_root") is not None
                     and meta["project_root"] != project_dir)
                 or (meta.get("config_fingerprint") is not None
@@ -10791,35 +11396,6 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     else:
         cur.execute("SELECT path, mtime, hash FROM files")
         existing = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
-
-    supported_exts = {".py", ".js", ".ts", ".tsx", ".go", ".rs"}
-    # Files that could not be read/stat'd this run.  Their previously
-    # indexed rows are preserved (never purged on a failed read) and
-    # they are surfaced in result["failed"] / result["complete"].
-    failed_reads: list[str] = ["go.mod"] if _go_mod_failed else []
-    walk_errors: list[str] = []
-    py_files: list[str] = []
-    # Symlink policy (documented in docs/how-it-works.md):
-    # directory symlinks are never followed; a file symlink whose
-    # target resolves inside the project root is indexed under the
-    # link's path; a file symlink resolving outside the root is
-    # neither indexed nor read, and is reported in
-    # result["skipped_outside_root"] (not as a read failure — the
-    # graph is complete for the project as defined by its root).
-    skipped_outside_root: list[str] = []
-    root_resolved = Path(project_dir).resolve()
-    for root, dirs, files in os.walk(
-            project_dir,
-            onerror=lambda e: walk_errors.append(e.filename or str(e))):
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv", ".venv") and not os.path.islink(os.path.join(root, d))]
-        for f in files:
-            if Path(f).suffix.lower() in supported_exts:
-                full = os.path.join(root, f)
-                if not _within_root(root_resolved, Path(full)):
-                    skipped_outside_root.append(
-                        os.path.relpath(full, project_dir))
-                    continue
-                py_files.append(full)
 
     _REEXPORTS = {}
     _WILDCARD_IMPORTS = {}
@@ -11037,7 +11613,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         "SELECT path FROM files")}
     files_set.update(rel for rel, *_rest in all_files)
     all_edges, js_imports_resolved = resolve_js_import_edges(
-        all_edges, symbols_set, files_set, project_dir)
+        all_edges, symbols_set, files_set, project_dir, package_types, source_links)
     all_edges, js_members_demoted = resolve_js_member_edges(
         all_edges, symbols_set, project_dir)
 
@@ -11069,17 +11645,25 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
     for frm, to, kind, owner in all_edges:
         outcome, row = _split_candidate(
             frm, to, kind, owner, symbols_set, files_set)
-        (resolved_edges if outcome == "edge"
-         else unresolved_rows)[row] = row
+        if outcome == "edge":
+            resolved_edges[row] = row
+        else:
+            _merge_unresolved(unresolved_rows, row)
     cur.executemany(
         "INSERT OR IGNORE INTO edges "
         "(from_id, to_id, kind, owner_file) VALUES (?,?,?,?)",
         sorted(resolved_edges.values()),
     )
+    # ON CONFLICT merge, not INSERT OR IGNORE: a fresh candidate-
+    # provenance row must upgrade a stored non-promotable row
+    # with the same key (and vice versa never downgrade).
     cur.executemany(
-        "INSERT OR IGNORE INTO unresolved_edges "
-        "(from_id, raw_target, kind, reason, owner_file) "
-        "VALUES (?,?,?,?,?)",
+        "INSERT INTO unresolved_edges "
+        "(from_id, raw_target, kind, reason, owner_file, "
+        "promotable) VALUES (?,?,?,?,?,?) "
+        "ON CONFLICT(from_id, raw_target, kind, reason, "
+        "owner_file) DO UPDATE SET promotable = "
+        "MAX(promotable, excluded.promotable)",
         sorted(unresolved_rows.values()),
     )
     # Stored rows from unchanged owners: demote edges whose
@@ -11108,6 +11692,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         "INSERT INTO meta (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [("id_version", ID_VERSION),
+         ("resolver_version", RESOLVER_VERSION),
          ("project_root", project_dir),
          ("indexed_at", indexed_at),
          ("config_fingerprint", config_fingerprint),
@@ -11191,7 +11776,8 @@ def index_project(project_dir: str, db_path: Optional[str] = None, force: bool =
     """Index a project, incrementally by default.
 
     A force rebuild — explicit, or triggered by an incompatible
-    existing DB (ID version / project root / config fingerprint) —
+    existing DB (ID version / resolver version / project root /
+    config fingerprint) —
     is atomic: it builds a replacement DB beside the target and
     swaps it in only on success, so a failed rebuild preserves the
     prior graph.  Files that cannot be read keep their previously
@@ -11707,16 +12293,20 @@ def query_search(conn: sqlite3.Connection, query: str, as_json: bool = False) ->
     return "\n".join(lines)
 
 
-def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False) -> str:
+def query_callers(conn: sqlite3.Connection, symbol: str, as_json: bool = False,
+                  *, raise_on_missing: bool = False) -> str:
     cur = conn.cursor()
     matches = _resolve_symbol(conn, symbol)
     if not matches:
-        if as_json:
-            return json.dumps({"error": f"No symbol '{symbol}' found.",
+        text = f"No symbol '{symbol}' found."
+        if as_json and not raise_on_missing:
+            return json.dumps({"error": text,
                                **_completeness_fields(conn)})
         warning = _completeness_warning(conn)
-        text = f"No symbol '{symbol}' found."
-        return f"{warning}\n{text}" if warning else text
+        text = f"{warning}\n{text}" if warning else text
+        if raise_on_missing:
+            raise LookupError(text)
+        return text
     out: dict[str, Any] = {"symbol": symbol, "callers": []}
     text_lines = []
     if len(matches) > 1:
@@ -11760,7 +12350,8 @@ def _validate_blast_hops(hops: int) -> None:
         raise ValueError("hops must be an integer of at least 1")
 
 
-def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: bool = False) -> str:
+def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2,
+                as_json: bool = False, *, raise_on_missing: bool = False) -> str:
     _validate_blast_hops(hops)
     cur = conn.cursor()
     matches = _resolve_symbol(conn, target)
@@ -11788,15 +12379,17 @@ def query_blast(conn: sqlite3.Connection, target: str, hops: int = 2, as_json: b
             except sqlite3.Error:
                 known_file = None
             if not known_file:
-                if as_json:
+                text = f"No symbol or file '{target}' found."
+                if as_json and not raise_on_missing:
                     return json.dumps(
-                        {"error": f"No symbol or file "
-                                  f"'{target}' found.",
+                        {"error": text,
                          **_completeness_fields(conn)},
                         indent=2)
                 warning = _completeness_warning(conn)
-                text = f"No symbol or file '{target}' found."
-                return f"{warning}\n{text}" if warning else text
+                text = f"{warning}\n{text}" if warning else text
+                if raise_on_missing:
+                    raise LookupError(text)
+                return text
             seed_ids = [f"{target}::{MODULE_SENTINEL}"]
         target_id = f"{target}::{MODULE_SENTINEL}"
         target_file = target
@@ -11915,7 +12508,9 @@ def _graph_generation(cur, complete: bool, failed: list) -> str:
     `indexed_at` alone cannot do this: it has second precision.
     """
     h = hashlib.sha256()
-    h.update(f"id_version={ID_VERSION}\ncomplete={complete}\n"
+    h.update(f"id_version={ID_VERSION}\n"
+             f"resolver_version={RESOLVER_VERSION}\n"
+             f"complete={complete}\n"
              f"failed={json.dumps(failed)}\n".encode())
     for table, query in (
         ("files", "SELECT path, hash FROM files ORDER BY path"),
@@ -11924,7 +12519,8 @@ def _graph_generation(cur, complete: bool, failed: list) -> str:
         ("edges", "SELECT from_id, to_id, kind, owner_file FROM "
                   "edges ORDER BY from_id, to_id, kind, owner_file"),
         ("unresolved", "SELECT from_id, raw_target, kind, reason, "
-                       "owner_file FROM unresolved_edges ORDER BY "
+                       "owner_file, promotable FROM "
+                       "unresolved_edges ORDER BY "
                        "from_id, raw_target, kind, reason, owner_file"),
     ):
         h.update(f"[{table}]\n".encode())
@@ -12931,7 +13527,7 @@ def context_explore(conn: sqlite3.Connection, symbol: Any = None,
     # nulls edges_total (symbol discovery still completes).
     root_ids = [r[0] for r in root_rows]
     root_set = set(root_ids)
-    nodes: dict = {}   # id -> [distance, relation, paths]
+    nodes: dict = {}   # id -> [distance, ordering relation, paths, edge relations]
     traversed_edges: set = set()
     frontier = list(root_ids)
     visited = set(root_ids)
@@ -12988,17 +13584,20 @@ def context_explore(conn: sqlite3.Connection, symbol: Any = None,
                 neighbour = to if relation == "callee" else frm
                 if neighbour in root_set:
                     continue
+                edge_direction = "outgoing" if relation == "callee" else "incoming"
+                edge_relation = (edge_direction, kind)
                 if neighbour in nodes:
                     entry_node = nodes[neighbour]
                     if entry_node[0] == distance:
                         entry_node[2] = min(entry_node[2] + 1, 99)
                         if entry_node[1] != relation:
                             entry_node[1] = "mixed"
+                        entry_node[3].add(edge_relation)
                     continue
                 if len(nodes) >= _TRAVERSAL_CAP:
                     traversal_capped = True
                     continue
-                nodes[neighbour] = [distance, relation, 1]
+                nodes[neighbour] = [distance, relation, 1, {edge_relation}]
                 if neighbour not in visited:
                     visited.add(neighbour)
                     next_frontier.append(neighbour)
@@ -13130,12 +13729,20 @@ def context_explore(conn: sqlite3.Connection, symbol: Any = None,
     packed = 0
     first_block = None
     for sym_id in page_ids:
-        distance, relation, paths = nodes[sym_id]
+        distance, _, paths, edge_relations = nodes[sym_id]
+        relations = [{"direction": d, "kind": k}
+                     for d, k in sorted(edge_relations)]
+        relation = (_explore_relation_label(**relations[0])
+                    if len(relations) == 1 else "mixed")
         block, _ = _symbol_block(
             conn, rows_by_id[sym_id], expected_root,
             with_signature=distance <= 1, cache=cache)
         block.update({"distance": distance, "relation": relation,
                       "paths": paths})
+        # The existing caller/callee values already encode calls and direction.
+        # Include explicit pairs when the label alone cannot carry both.
+        if relation not in ("caller", "callee"):
+            block["relations"] = relations
         if first_block is None:
             first_block = block
         env["symbols"].append(block)
@@ -13419,6 +14026,14 @@ def _render_show_text(env: dict) -> str:
     return "\n".join(lines)
 
 
+def _explore_relation_label(direction: str, kind: str) -> str:
+    if kind == "calls":
+        return "caller" if direction == "incoming" else "callee"
+    if kind == "extends":
+        return "subclass" if direction == "incoming" else "superclass"
+    return f"{direction} {kind}"
+
+
 def _render_explore_text(env: dict) -> str:
     if not env["ok"]:
         return _render_error_text(env)
@@ -13460,8 +14075,10 @@ def _render_explore_text(env: dict) -> str:
             f"Symbols ({coverage['symbols_returned']} of "
             f"{coverage['symbols_total']}):")
         for sym in env["symbols"]:
+            labels = ", ".join(_explore_relation_label(**item)
+                               for item in sym.get("relations", []))
             lines.append(
-                f"  - [{sym['relation']} d{sym['distance']}] "
+                f"  - [{labels or sym['relation']} d{sym['distance']}] "
                 f"{sym['id']} ({sym['location']})")
     if env["unresolved"]:
         lines.append(f"Unresolved references from roots "
@@ -13656,8 +14273,8 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
     incremental index when contents change.  Snapshots hash file
     contents (plus mtime_ns/size), so watch has the same freshness
     guarantee as `index`: a same-size edit with a preserved mtime is
-    still detected.  Root `go.mod` / `.litecodegraph.json` are
-    watched too, since they steer resolution.  Returns the number
+    still detected.  Root `go.mod` / `.litecodegraph.json` and project
+    `package.json` boundaries are watched too, since they steer resolution.  Returns the number
     of reindexes.
     """
     if not math.isfinite(interval) or interval <= 0:
@@ -13678,6 +14295,9 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
             # Same symlink policy as indexing: directory symlinks
             # are never followed, and files resolving outside the
             # project root are neither hashed nor read.
+            if "package.json" in files or "package.json" in dirs:
+                manifest = Path(root) / "package.json"
+                snap[os.path.relpath(manifest, project_dir)] = _js_package_type(manifest)
             dirs[:] = [d for d in dirs if not d.startswith(".")
                       and d not in ("__pycache__", "node_modules", "venv", ".venv")
                       and not os.path.islink(os.path.join(root, d))]
@@ -13698,7 +14318,8 @@ def watch_project(project_dir: str, db_path: Optional[str] = None,
                     # previously present file registers as changed
                     # and the reindex reports it via result["failed"].
                     continue
-                snap[rel] = (st.st_mtime_ns, st.st_size, digest)
+                snap[rel] = (st.st_mtime_ns, st.st_size, digest,
+                             Path(f).suffix.lower() in JS_EXTENSIONS and os.path.islink(full))
         return snap
 
     # Baseline BEFORE the initial index, then re-check: a change
