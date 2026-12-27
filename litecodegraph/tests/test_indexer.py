@@ -2797,6 +2797,40 @@ def test_rust_generic_trait_impls_keep_distinct_methods(tmp_path):
     assert index_project(str(proj), db)["indexed"] == 0
 
 
+def test_rust_generic_self_types_keep_stable_method_ids(tmp_path):
+    proj, db, conn = _index_files(tmp_path, {
+        "lib.rs": (
+            "struct Pair<T>(T);\n"
+            "trait Convert<T> { fn get(&self) -> T; fn run(&self) -> T; }\n"
+            "impl Convert< /* result */ u8 > for Pair< u8 > {\n"
+            "    fn get(&self) -> u8 { 8 }\n"
+            "    fn run(&self) -> u8 { self.get() }\n"
+            "}\n"
+            "impl Convert<u8> for Pair</* input */ u16> {\n"
+            "    fn get(&self) -> u8 { 16 }\n"
+            "    fn run(&self) -> u8 { Self::get(self) }\n"
+            "}\n"),
+    })
+    methods = dict(conn.execute("SELECT id, line_start FROM symbols WHERE kind='method'"))
+    edges = _all_edges(conn)
+    for bits, line in [(8, 4), (16, 8)]:
+        prefix = f"lib.rs::<Pair<u{bits}> as Convert<u8>>::"
+        assert methods[prefix + "get"] == line
+        assert (prefix + "run", prefix + "get", "calls", "lib.rs") in edges
+    _assert_no_dangling(conn)
+    conn.close()
+
+    source = proj / "lib.rs"
+    source.write_text(source.read_text().replace("< /* result */ u8 >", "<u8>")
+                      .replace("< u8 >", "<u8>").replace("/* input */ ", ""))
+    assert index_project(str(proj), db)["indexed"] == 1
+    conn = connect(db)
+    assert dict(conn.execute(
+        "SELECT id, line_start FROM symbols WHERE kind='method'")) == methods
+    assert _all_edges(conn) == edges
+    conn.close()
+
+
 def test_rust_trait_qualified_ids_and_trait_aware_self(tmp_path):
     """G06: two traits' run() for one type are distinct symbols;
     self.run() inside one trait impl resolves to that trait,

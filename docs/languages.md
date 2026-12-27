@@ -437,9 +437,11 @@ not affect the capture and does not invalidate it).
   e.g. `file.py::Outer.Inner.deep`)
 - Go / Rust: `file.go::Type::Method`, `file.rs::Type::method`
 - Rust trait impls: `file.rs::<Type as Trait>::method` (distinct
-  from the inherent `file.rs::Type::method`). Trait arguments are
-  part of the method ID, so `<Widget as Convert<u8>>::get` and
-  `<Widget as Convert<u16>>::get` have separate source ranges.
+  from the inherent `file.rs::Type::method`). Generic arguments on
+  both sides of `as` are part of the ID. For example,
+  `<Pair<u8> as Convert<u8>>::get` and `<Pair<u16> as Convert<u8>>::get`
+  have separate source ranges. Spacing and comments inside the
+  argument lists do not affect the ID.
   The type still has one `implements` edge to the trait definition.
 - Module level: `file.py::@module` (synthetic sentinel; cannot
   collide with a real `def file()`)
