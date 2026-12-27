@@ -8502,9 +8502,9 @@ def test_git_listing_disables_repo_configured_hooks(tmp_path, monkeypatch):
     assert core._git_visible_paths(str(project)) == {"tracked.py"}
     args = captured["args"]
     assert args[0:2] == ["git", "-C"]
-    assert args[2:4] == ["-c", "core.fsmonitor=false"]
-    assert args[4:6] == ["-c", "core.untrackedCache=false"]
-    assert args[6] == "ls-files"
+    assert args[3:5] == ["-c", "core.fsmonitor=false"]
+    assert args[5:7] == ["-c", "core.untrackedCache=false"]
+    assert args[7] == "ls-files"
     assert captured["kwargs"].get("shell") is not True
 
 
