@@ -7,9 +7,68 @@ All notable changes to litecodegraph. Format follows
 
 ### Changed
 - **Index visibility:** exclude Python virtual environments (detected by
-  pyvenv.cfg) and Git-ignored files from indexing while retaining tracked
-  files; document that Git-based listing does not recurse into nested
-  repositories or submodules.
+  `pyvenv.cfg`) and Git-ignored files while retaining tracked files; document
+  that Git-based listing does not recurse into nested repositories or submodules.
+- Rust methods from different specializations of the same trait now have
+  distinct IDs. Existing indexes rebuild once on the next index or watch run.
+
+### Added
+- `codegraph doctor` checks index health and reports parser versions in text or JSON.
+
+### Fixed
+- Python package imports resolve calls through a unique submodule or package
+  symbol. Competing bindings remain unresolved.
+
+## 0.6.1 — 2026-12-27
+
+### Fixed
+- **Unresolved references no longer promote to edges by
+  spelling** (#58). External, ambiguous, unknown-receiver and
+  incomplete-index unresolved rows stay unresolved; promotion
+  requires an eligible reason, candidate provenance and an
+  exact indexed symbol.
+- **Resolver changes invalidate old indexes** (#59).
+  `RESOLVER_VERSION` is persisted with the index; a missing or
+  mismatched marker triggers a one-time atomic rebuild instead
+  of serving stale resolution results.
+- **Comment-separated JS re-exports invalidate correctly**
+  (#60). Module specifiers now come from tree-sitter syntax
+  rather than regex, so incremental indexing matches a forced
+  rebuild.
+- **Explore labels preserve relation kind** (#62, @shi1720).
+  Subclass/superclass/implements neighbours are no longer
+  mislabelled as callers/callees; non-call and mixed relations
+  carry a `relations` array.
+- **MCP legacy tools report unknown symbols as errors**
+  (#61, @shi1720). `codegraph_callers`/`codegraph_blast`
+  return `isError: true` for a missing target instead of a
+  successful empty result.
+- **CLI numeric arguments are validated** (#51, @shi1720).
+  Invalid `--hops` and watch `--interval` values fail with a
+  clean error instead of silent empty output or a traceback.
+- **Changelog/release-gate trap removed** (#65, @leofratu).
+  Contributors can add Unreleased entries without breaking the
+  release tests; tagging with a non-empty Unreleased is still
+  blocked by the release gate.
+
+### Added
+- **Mermaid export for explore** (#64, @leofratu).
+  `codegraph explore <symbol> --format mermaid` renders the
+  bounded explore page as a flowchart with edge-kind labels,
+  escaped names, and truncation/incomplete-index comments.
+  Unresolved references are excluded.
+- **CommonJS export resolution** (#63, @axmeliee; require
+  edges #41). `require()` calls resolve into proven
+  `module.exports` / `exports.name` targets, including direct
+  calls and `new C()`; `.default()` resolves only when
+  explicitly exported. Symlink or unreadable-`package.json`
+  sources stay unresolved rather than guessed.
+- **Contributor documentation** (#37/#38 @rajumuke-dev,
+  #39 @shi1720, #40 @Jackson33bo): FAQ updated to 7 MCP
+  tools, CLI `--help` text, quickstart `show`/`explore`
+  examples, a synced README CLI synopsis, and module
+  docstrings pointing at live CLI help (#57, @shi1720).
+  CONTRIBUTING improved (#28).
 
 ## 0.6.0 — 2026-12-26
 
