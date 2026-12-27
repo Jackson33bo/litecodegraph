@@ -5,6 +5,9 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+### Fixed
+- Python bare decorators (@name and @module.name) now participate in call-graph resolution; unknown decorators are retained as unresolved references.
+
 ## 0.6.0 — 2026-12-26
 
 ### Added
