@@ -8732,15 +8732,15 @@ def test_index_ignores_foreign_git_environment(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     _init_git_project(project)
-    (project / ".gitignore").write_text("ignored.py\\n")
-    (project / "visible.py").write_text("def visible():\\n    return 1\\n")
-    (project / "ignored.py").write_text("def ignored():\\n    return 2\\n")
+    (project / ".gitignore").write_text("ignored.py\n")
+    (project / "visible.py").write_text("def visible():\n    return 1\n")
+    (project / "ignored.py").write_text("def ignored():\n    return 2\n")
 
     other_repo = tmp_path / "other-repo"
     other_repo.mkdir()
     _init_git_project(other_repo)
     (other_repo / "foreign.py").write_text(
-        "def foreign_repo_symbol():\\n    return 3\\n")
+        "def foreign_repo_symbol():\n    return 3\n")
 
     import subprocess as _subprocess
     _subprocess.run(
