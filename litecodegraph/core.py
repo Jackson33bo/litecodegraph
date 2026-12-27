@@ -809,7 +809,10 @@ def _git_visible_paths(project_dir: str) -> Optional[set[str]]:
     """
     try:
         result = subprocess.run(
-            ["git", "-C", project_dir, "ls-files", "--cached", "--others",
+            ["git", "-C", project_dir,
+             "-c", "core.fsmonitor=false",
+             "-c", "core.untrackedCache=false",
+             "ls-files", "--cached", "--others",
              "--exclude-standard", "-z"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             check=False, timeout=10)
