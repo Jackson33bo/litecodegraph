@@ -121,10 +121,25 @@ codegraph search <query> [--db PATH] [--json]
 codegraph show <symbol> [--db PATH] [--json] [--max-chars N] [--limit N] [--max-source-lines N] [--no-source] [--cursor C]
 codegraph explore [<symbol>] [--question TEXT] [--depth N] [--direction both|callers|callees] [--max-chars N] [--max-symbols N] [--max-roots N] [--source none|root] [--max-source-lines N] [--cursor C] [--db PATH] [--json | --format mermaid]
 codegraph stats [--db PATH] [--json]
+codegraph doctor [--db PATH] [--json]
 codegraph watch [--db PATH] <dir> [--interval N] [--once] [--quiet]    # polling interval is finite and > 0 seconds
 codegraph export [--format json|graphml] [--db PATH] [--out FILE]
 codegraph diff <before.db> <after.db> [--json]             # call-graph changes
 ```
+
+Run `codegraph doctor` to check the index without rebuilding it. Before
+sharing the report, review local paths and file names. With `--json`,
+`status` is `ok` (exit 0), or `missing`, `unreadable`, `outdated`,
+`broken` (foreign key violations) or `incomplete` (exit 1). The
+`error` field explains failures. Unknown metadata is `null`.
+
+- `versions` lists litecodegraph, Python, tree-sitter and the installed grammar versions.
+- `db_path` and `project_root` identify the database and its project.
+- `schema_version` reports the layout (`current` or `legacy`). The database
+  stores no numeric schema version. `resolver_version` and `id_version` are the stored markers.
+- `index_complete` and `index_failed` describe the last indexing run.
+- `counts` gives files, symbols and edges. `edges_by_kind` breaks down the
+  edge total and `foreign_key_violations` counts failed references.
 
 To share a diagram on GitHub, run
 `codegraph explore run_pipeline --depth 1 --format mermaid` and paste the

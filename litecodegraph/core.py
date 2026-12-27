@@ -14119,12 +14119,61 @@ def query_explore(conn: sqlite3.Connection, symbol: Any = None,
     return _dumps(env) if as_json else _render_explore_text(env)
 
 
-def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
+def _graph_counts(conn: sqlite3.Connection) -> tuple:
     cur = conn.cursor()
     n_files = cur.execute("SELECT COUNT(*) FROM files").fetchone()[0]
     n_syms  = cur.execute("SELECT COUNT(*) FROM symbols WHERE kind != 'file'").fetchone()[0]
-    n_edges = cur.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
     edge_kinds = dict(cur.execute("SELECT kind, COUNT(*) FROM edges GROUP BY kind").fetchall())
+    return n_files, n_syms, sum(edge_kinds.values()), edge_kinds
+
+
+def diagnose_index(db_path: Optional[str] = None) -> dict:
+    """Inspect a snapshot without creating, migrating or rebuilding the index."""
+    result = dict(status="ok", error=None, db_path=db_path, project_root=None,
+                  schema_version=None, id_version=None, resolver_version=None,
+                  index_complete=None, index_failed=None, counts=None,
+                  edges_by_kind=None, foreign_key_violations=None)
+    try:
+        path, _ = _find_db_bound(db_path)
+        result["db_path"] = os.path.abspath(path)
+        conn = connect_readonly(path)
+        try:
+            conn.execute("BEGIN")
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            # There is no numeric schema marker. Use the same layout
+            # check as the indexer's migration decision.
+            current = _is_current_schema(conn, tables)
+            result["schema_version"] = "current" if current else "legacy"
+            if "meta" in tables:
+                result.update(conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN "
+                    "('project_root', 'id_version', 'resolver_version')"))
+            result.update(_completeness_fields(conn))
+            files, symbols, edges, kinds = _graph_counts(conn)
+            violations = sum(1 for _ in conn.execute("PRAGMA foreign_key_check"))
+            result.update(counts=dict(files=files, symbols=symbols, edges=edges),
+                          edges_by_kind=kinds, foreign_key_violations=violations)
+            if violations:
+                result.update(status="broken", error="Foreign key check failed")
+            elif (not current or result["id_version"] != ID_VERSION
+                  or result["resolver_version"] != RESOLVER_VERSION):
+                result.update(status="outdated", error="Version mismatch. Rebuild with "
+                              "codegraph index <project> --force")
+            elif result["index_complete"] is False:
+                result.update(status="incomplete", error="Some files could not be indexed")
+        finally:
+            conn.close()
+    except FileNotFoundError as exc:
+        result.update(status="missing", error=str(exc))
+    except (OSError, sqlite3.Error) as exc:
+        result.update(status="unreadable", error=str(exc))
+    return result
+
+
+def query_stats(conn: sqlite3.Connection, as_json: bool = False) -> str:
+    cur = conn.cursor()
+    n_files, n_syms, n_edges, edge_kinds = _graph_counts(conn)
     # Unresolved references are stored separately from edges;
     # report their count/reasons additively.  A legacy DB without
     # the table reports None (unknown), never zero.
