@@ -2315,9 +2315,9 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
             if m:
                 enclosing = ".".join(container + (m.group(1),))
                 container = container + (m.group(1),)
+        callee_id = None
         if node.type == "call":
             func_node = node.child_by_field_name("function")
-            callee_id = None
             if func_node and func_node.type == "identifier":
                 callee = node_text(src, func_node)
                 nested = f"{enclosing}.{callee}" if enclosing else None
