@@ -5,6 +5,12 @@ All notable changes to litecodegraph. Format follows
 
 ## Unreleased
 
+### Changed
+- **Index visibility:** exclude Python virtual environments (detected by
+  pyvenv.cfg) and Git-ignored files from indexing while retaining tracked
+  files; document that Git-based listing does not recurse into nested
+  repositories or submodules.
+
 ## 0.6.0 — 2026-12-26
 
 ### Added
