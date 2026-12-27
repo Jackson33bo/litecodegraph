@@ -74,9 +74,14 @@ Details that matter:
   reference it could decide is unresolved conservatively
   unless a later unconditional binding supersedes it.
 
+- For `from . import helpers` and `from pkg import helpers`, a call to
+  `helpers.run()` resolves to the indexed submodule when the package
+  initializer has no competing binding. If only the initializer defines
+  a function named `helpers`, a call to `helpers()` resolves there.
+
 **Unresolved (no resolved edge):** dynamic dispatch,
-conditional/dynamic `__all__`, `from . import submodule`
-module-vs-symbol ambiguity, imports of missing modules/symbols
+conditional/dynamic `__all__`, competing package bindings and submodules
+(including conditional imports), imports of missing modules/symbols
 (recorded `missing_module`/`missing_symbol` — an absent
 stdlib/third-party module looks like a missing local module in
 one file, so it is not labelled `external`), and

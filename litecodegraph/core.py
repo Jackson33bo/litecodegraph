@@ -258,7 +258,7 @@ ID_VERSION = "4"
 # after ID_VERSION reached "4", so pre-#41 DBs would never have
 # gained those edges incrementally).  1 = first persisted marker;
 # every DB built before it exists is treated as older.
-RESOLVER_VERSION = "2"
+RESOLVER_VERSION = "3"
 
 # Synthetic module-level node per file.  `@` cannot appear in an
 # identifier in any supported language, so file::@module can
@@ -1205,16 +1205,27 @@ def _reexports_from_state(state: dict,
     return out
 
 
+def _python_bindings(tree: Any, rel_path: str) -> dict:
+    state = _module_binding_state(tree, rel_path)
+    exports = _reexports_from_state(state)
+    if posixpath.basename(rel_path) == "__init__.py":
+        # Keep local package bindings too. Even an assignment without
+        # a symbol row can compete with a same-named submodule.
+        for name in state:
+            exports.setdefault(name, (rel_path, name))
+    return exports
+
+
 def _python_reexports(code: str, rel_path: str) -> dict:
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError):
         return {}
-    return _reexports_from_state(
-        _module_binding_state(tree, rel_path))
+    return _python_bindings(tree, rel_path)
 
 
-def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
+def extract_python(code: str, rel_path: str,
+                   indexed_files: Optional[set] = None) -> tuple[list[Symbol], list[Edge]]:
     parser = get_parser(".py")
     if not parser:
         return [], []
@@ -1365,6 +1376,12 @@ def extract_python(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
                     target_file = _resolve_relative_module(rel_path, level, mod_name)
 
             if target_file:
+                # Only a from-import can implicitly load a child module.
+                # Plain 'import pkg' does not imply 'import pkg.helpers'.
+                if indexed_files and target_file not in indexed_files:
+                    init = target_file[:-3] + "/__init__.py"
+                    if init in indexed_files:
+                        target_file = init
                 # Only a module-level import is a re-export: an
                 # import inside a function/class/lambda binds a
                 # local name, not a module attribute another
@@ -8751,9 +8768,10 @@ def extract_rust(code: str, rel_path: str) -> tuple[list[Symbol], list[Edge]]:
     symbols.append((f"{rel_path}::{MODULE_SENTINEL}", MODULE_SENTINEL, "file", rel_path, 1, code.count("\n") + 1))
     return symbols, edges
 
-def extract_symbols_and_edges(code: str, file_path: str, rel_path: str, lang: str = "python") -> tuple[list[Symbol], list[Edge]]:
+def extract_symbols_and_edges(code: str, file_path: str, rel_path: str, lang: str = "python",
+                              indexed_files: Optional[set] = None) -> tuple[list[Symbol], list[Edge]]:
     if lang == "python":
-        return extract_python(code, rel_path)
+        return extract_python(code, rel_path, indexed_files)
     elif lang in ("javascript", "typescript"):
         return extract_js_ts(code, rel_path, lang)
     elif lang == "go":
@@ -8802,6 +8820,21 @@ def resolve_reexport_edges(symbols_set: set, edges: list,
         if not m:
             continue
         first, remainder = m.group(1), m.group(2)
+        if (files_set and posixpath.basename(to_file) == "__init__.py"
+                and to_file in files_set and not frm.startswith(to_file + "::")):
+            base = posixpath.join(posixpath.dirname(to_file), first)
+            modules = [path for path in (base + ".py", base + "/__init__.py")
+                       if path in files_set]
+            if len(modules) > 1 or (modules and first in _REEXPORTS.get(to_file, {})):
+                edges[i] = (frm, _unresolved_target(to, "ambiguous_symbol"),
+                            kind) + tuple(edge[3:])
+                continue
+            if modules and remainder.startswith("."):
+                to_file, qualified = modules[0], remainder[1:]
+                first, _, rest = qualified.partition(".")
+                remainder = "." + rest if rest else ""
+                to = f"{to_file}::{qualified}"
+                edges[i] = (frm, to, kind) + tuple(edge[3:])
         entry = _REEXPORTS.get(to_file, {}).get(first)
         if not entry:
             continue
@@ -11025,9 +11058,10 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
                         continue
                     # `from pkg import sub` may bind pkg/sub.py.
                     if target_file.endswith(".py"):
-                        base = target_file[:-3]
-                        deps.add(f"{base}/{alias.name}.py")
-                        deps.add(f"{base}/{alias.name}/__init__.py")
+                        base = (posixpath.dirname(target_file)
+                                if posixpath.basename(target_file) == "__init__.py"
+                                else target_file[:-3])
+                        add_py_module(posixpath.join(base, alias.name + ".py"))
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     parts = alias.name.split(".")
@@ -11038,8 +11072,7 @@ def _dependency_targets(code: str, rel_path: str, lang: str) -> set:
         # Module-level bindings only (G10), with conditional
         # imports ambiguous rather than last-branch-wins:
         # see _module_binding_state().
-        _REEXPORTS[rel_path] = _reexports_from_state(
-            _module_binding_state(tree, rel_posix))
+        _REEXPORTS[rel_path] = _python_bindings(tree, rel_posix)
         return deps
     if lang == "rust":
         _symbols, edges = extract_rust(code, rel_path)
@@ -11561,7 +11594,7 @@ def _index_project_in_place(project_dir: str, db_path: Optional[str] = None, for
         # contents cannot leak into resolution.
         _REEXPORTS.pop(rel, None)
         _WILDCARD_IMPORTS.pop(rel, None)
-        symbols, edges = extract_symbols_and_edges(code, full, rel, lang)
+        symbols, edges = extract_symbols_and_edges(code, full, rel, lang, current_rel_paths)
         all_symbols.extend(symbols)
         # Tag every candidate with its owner file: purge and
         # unresolved storage are owner-driven from here on.

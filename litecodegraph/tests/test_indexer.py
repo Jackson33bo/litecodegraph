@@ -1240,6 +1240,49 @@ def _index_files(tmp_path, files):
     return proj, db, connect(db)
 
 
+@pytest.mark.parametrize("package", [".", "pkg"])
+def test_python_package_member_resolution(tmp_path, package):
+    proj, db, conn = _index_files(tmp_path, {
+        "pkg/__init__.py": (
+            "def start(): pass\n"
+            "def both(): pass\n"
+            "if enabled:\n    from .other import maybe\n"
+            "config = None\n"),
+        "pkg/helpers.py": "def run(): pass\n",
+        "plain.py": "import pkg\ndef go(): pkg.helpers.run()\n",
+        "pkg/both.py": "def run(): pass\n",
+        "pkg/maybe.py": "def run(): pass\n",
+        "pkg/config.py": "def run(): pass\n",
+        "pkg/other.py": "def maybe(): pass\n",
+        "pkg/app.py": (
+            f"from {package} import helpers as h, start, both, maybe, absent, config\n"
+            "def go():\n    h.run()\n    start()\n    both()\n    both.run()\n"
+            "    maybe.run()\n    absent.run()\n    config.run()\n"),
+    })
+
+    def calls(connection):
+        return {to for frm, to, kind, _ in _all_edges(connection)
+                if frm == "pkg/app.py::go" and kind == "calls"}
+
+    assert calls(conn) == {"pkg/helpers.py::run", "pkg/__init__.py::start"}
+    assert not any(frm == "plain.py::go" and kind == "calls"
+                   for frm, _, kind, _ in _all_edges(conn))
+    reasons = {raw.split("::")[-1]: reason
+               for frm, raw, kind, reason, _ in _unresolved(conn)
+               if frm == "pkg/app.py::go" and kind == "calls"}
+    assert reasons == {"both": "ambiguous_symbol", "both.run": "ambiguous_symbol",
+                       "maybe.run": "ambiguous_symbol", "config.run": "ambiguous_symbol",
+                       "absent.run": "missing_symbol"}
+    conn.close()
+
+    # A newly added submodule competes with the existing function.
+    (proj / "pkg/start.py").write_text("def run(): pass\n")
+    index_project(str(proj), db)
+    conn = connect(db)
+    assert calls(conn) == {"pkg/helpers.py::run"}
+    conn.close()
+
+
 def test_python_wildcard_import_honors_all(tmp_path):
     """from lib import * resolves names in __all__ (calls, method
     calls, class bases) and nothing else: a public name excluded
