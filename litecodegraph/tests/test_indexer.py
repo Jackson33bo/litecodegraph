@@ -1233,6 +1233,57 @@ def test_python_wildcard_dynamic_all_is_unresolved(tmp_path):
     assert not any(f == "app.py::use" for f, _ in edges), edges
 
 
+def test_python_bare_decorators_resolve_and_unknown_ones_stay_unresolved(
+        tmp_path):
+    """Bare decorators are calls from their containing scope. Known
+    local/imported decorators resolve, unknown decorators remain
+    unresolved, and built-in descriptors do not create phantom rows."""
+    _, _, conn = _index_files(tmp_path, {
+        "decorators.py": (
+            "def target(value):\\n"
+            "    return value\\n"),
+        "app.py": (
+            "from decorators import target\\n"
+            "import decorators as dec\\n"
+            "@target\\n"
+            "def decorated_function():\\n"
+            "    pass\\n"
+            "@dec.target\\n"
+            "class DecoratedClass:\\n"
+            "    pass\\n"
+            "@missing_decorator\\n"
+            "def unresolved_function():\\n"
+            "    pass\\n"
+            "class Container:\\n"
+            "    @target\\n"
+            "    def method(self):\\n"
+            "        pass\\n"
+            "    @property\\n"
+            "    def value(self):\\n"
+            "        return 1\\n"
+            "    @staticmethod\\n"
+            "    def helper():\\n"
+            "        pass\\n"),
+    })
+    calls = {(r[0], r[1]) for r in conn.execute(
+        "SELECT from_id, to_id FROM edges WHERE kind='calls'")}
+    unresolved = {(r[0], r[1], r[2]) for r in conn.execute(
+        "SELECT from_id, raw_target, reason FROM unresolved_edges "
+        "WHERE kind='calls'")}
+    marker = conn.execute(
+        "SELECT value FROM meta WHERE key='resolver_version'").fetchone()
+    conn.close()
+
+    assert ("app.py::@module", "decorators.py::target") in calls, calls
+    assert ("app.py::DecoratedClass", "decorators.py::target") in calls, calls
+    assert ("app.py::Container", "decorators.py::target") in calls, calls
+    assert ("app.py::@module", "missing_decorator",
+            "missing_symbol") in unresolved, unresolved
+    assert not any(raw in ("property", "staticmethod", "classmethod")
+                   for _, raw, _ in unresolved), unresolved
+    assert marker == ("3",), marker
+
+
 def test_python_class_bases_from_ast_superclasses(tmp_path):
     """Bases come from the AST superclass list: Generic[T] contributes
     Generic only (never T), metaclass=Meta contributes nothing (never
